@@ -146,7 +146,8 @@ fn run_once(cmd: &EngineCommand, stop: &AtomicBool, child: &Mutex<Option<Child>>
     *stdin.lock().unwrap() = c.stdin.take();
     let _ = events.send(EventKind::Started { pid: c.id() });
     let advertised = Arc::new(OnceLock::new());
-    let reader = c.stdout.take().map(|out| spawn_reader(out, events.clone(), advertised.clone()));
+    let delivery = Arc::new(Mutex::new(Some(events.clone())));
+    let reader = c.stdout.take().map(|out| spawn_reader(out, delivery.clone(), advertised.clone()));
     *child.lock().unwrap() = Some(c);
 
     let code = loop {
@@ -169,13 +170,20 @@ fn run_once(cmd: &EngineCommand, stop: &AtomicBool, child: &Mutex<Option<Child>>
     if let Some(done) = reader {
         let _ = done.recv_timeout(DRAIN);
     }
+    // An inherited pipe can outlive the engine. Serialize the last send with closing this
+    // attempt's delivery path so even a buffered line cannot follow Exited.
+    delivery.lock().unwrap().take();
     let stable = advertised.get().is_some_and(|start| exited.duration_since(*start) >= STABLE);
     let _ = events.send(EventKind::Exited { code, stable });
     stable
 }
 
 /// Reads engine output line by line until EOF or a read error. Returns a channel that closes when done.
-fn spawn_reader(out: impl Read + Send + 'static, events: Sender<EventKind>, advertised: Arc<OnceLock<Instant>>) -> mpsc::Receiver<()> {
+fn spawn_reader(
+    out: impl Read + Send + 'static,
+    delivery: Arc<Mutex<Option<Sender<EventKind>>>>,
+    advertised: Arc<OnceLock<Instant>>,
+) -> mpsc::Receiver<()> {
     let (done_tx, done_rx) = mpsc::channel::<()>();
     thread::spawn(move || {
         let _done = done_tx;
@@ -193,6 +201,8 @@ fn spawn_reader(out: impl Read + Send + 'static, events: Sender<EventKind>, adve
                             Some(event) => EventKind::Engine { event },
                             None => EventKind::Log { line: line.to_string() },
                         };
+                        let guard = delivery.lock().unwrap();
+                        let Some(events) = guard.as_ref() else { return };
                         if matches!(event, EventKind::Engine { event: EngineEvent::Advertised }) {
                             advertised.get_or_init(Instant::now);
                         }
@@ -282,6 +292,47 @@ mod tests {
         let started = std::time::Instant::now();
         sup.stop();
         assert!(started.elapsed() < limit, "stop took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn an_inherited_stdout_cannot_advertise_after_the_next_attempt_starts() {
+        // The first attempt leaves an unterminated line in a pipe inherited by a helper.
+        // Release that pipe only after the supervisor has started the second attempt.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let script = r#"
+import subprocess, sys
+if input() == 'first':
+    hold = """
+import socket, sys
+s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 10)
+print('connected', flush=True)
+print('register_dnssd: advertised AirPlay service', end='', flush=True)
+s.recv(1)
+"""
+    subprocess.Popen([sys.executable, '-c', hold, sys.argv[1]], stdout=sys.stdout, stdin=subprocess.DEVNULL)
+    input()
+else:
+    print('replacement', flush=True)
+    sys.stdin.read()
+"#;
+        let mut cmd = python_engine(script);
+        cmd.args.push(listener.local_addr().unwrap().port().to_string());
+        cmd.restart_delay = Duration::ZERO;
+        let (tx, rx) = mpsc::channel();
+        let sup = Supervisor::start(cmd, move |e| { let _ = tx.send(e); });
+        assert!(matches!(collect(&rx, 1)[0], EventKind::Started { .. }));
+        sup.send_line("first").unwrap();
+        assert_eq!(collect(&rx, 1)[0], EventKind::Log { line: "connected".into() });
+        let (hold, _) = listener.accept().unwrap();
+        sup.send_line("exit").unwrap();
+        let restart = collect(&rx, 2);
+        assert!(matches!(restart[..], [EventKind::Exited { .. }, EventKind::Started { .. }]));
+        drop(hold);
+        sup.send_line("second").unwrap();
+        assert_eq!(collect(&rx, 1)[0], EventKind::Log { line: "replacement".into() });
+        sup.stop();
+        assert!(matches!(collect(&rx, 1)[0], EventKind::Exited { .. }));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 
     #[test]

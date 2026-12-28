@@ -59,9 +59,12 @@ impl RotatingLog {
     /// Opens `path` for appending, first moving any earlier run's log aside.
     pub fn open(path: &Path, max_bytes: u64, keep: usize) -> io::Result<Self> {
         if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
-            shift(path, keep)?;
-            if keep > 0 {
-                trim_to_tail(&numbered(path, 1), max_bytes)?;
+            // A busy archive should not disable the current log for the rest of this run.
+            let archived = shift(path, keep).and_then(|()| {
+                if keep == 0 { Ok(()) } else { trim_to_tail(&numbered(path, 1), max_bytes) }
+            });
+            if let Err(e) = archived {
+                eprintln!("open-airplay: could not archive {}: {e}", path.display());
             }
         }
         let file = append(path)?;
@@ -214,6 +217,22 @@ no newline".to_vec()), log.clone()).join().unwrap();
         log.write_line("third 123"); // would make 30
         assert_eq!(read(&dir, "engine.1.log").as_deref(), Some("first 123\nsecond 12\n"));
         assert_eq!(read(&dir, "engine.log").as_deref(), Some("third 123\n"));
+    }
+
+    #[test]
+    fn a_blocked_archive_at_startup_keeps_logging_and_rotates_at_the_real_size() {
+        let dir = dir("blocked-start");
+        let path = dir.join("engine.log");
+        let archive = dir.join("engine.1.log");
+        fs::write(&path, "old\n").unwrap();
+        fs::create_dir(&archive).unwrap();
+        let log = RotatingLog::open(&path, 8, 1).unwrap();
+        log.write_line("new");
+        assert_eq!(read(&dir, "engine.log").as_deref(), Some("old\nnew\n"));
+        fs::remove_dir(archive).unwrap();
+        log.write_line("next");
+        assert_eq!(read(&dir, "engine.1.log").as_deref(), Some("old\nnew\n"));
+        assert_eq!(read(&dir, "engine.log").as_deref(), Some("next\n"));
     }
 
     #[test]
