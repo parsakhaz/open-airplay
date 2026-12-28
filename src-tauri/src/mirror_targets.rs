@@ -16,7 +16,7 @@ impl MirrorTargets {
         self.epoch += 1;
         let epoch = self.epoch;
         if let Some(session) = self.get_mut(target) {
-            if session.is_active() {
+            if session.is_active() && !session.stopping {
                 let name = session.status().device.clone().unwrap_or_else(|| name.to_string());
                 return Err(format!("Already mirroring to {name}."));
             }
@@ -53,9 +53,21 @@ impl MirrorTargets {
         reconnect
     }
 
+    /// Freeze the covered sessions before disconnect is sent. A new start gets its own epoch.
+    pub fn begin_stop(&mut self, target: Option<&str>) -> bool {
+        let mut live = false;
+        for (t, session) in &mut self.sessions {
+            if target.is_none_or(|want| want == t) && session.is_active() {
+                session.stopping = true;
+                live = true;
+            }
+        }
+        live
+    }
+
     /// The TV a code goes to: `target` if it is asking, or without one, the only TV asking.
     pub fn asking_for_code(&self, target: Option<&str>) -> Option<String> {
-        let mut asking = self.sessions.iter().filter(|(t, s)| s.status().phase == MirrorPhase::Code && target.is_none_or(|want| want == t));
+        let mut asking = self.sessions.iter().filter(|(t, s)| !s.stopping && s.status().phase == MirrorPhase::Code && target.is_none_or(|want| want == t));
         let (first, _) = asking.next()?;
         asking.next().is_none().then(|| first.clone())
     }

@@ -124,6 +124,7 @@ pub enum FollowUp {
 #[derive(Debug, Default)]
 pub struct MirrorSession {
     pub(crate) epoch: u64,
+    pub(crate) stopping: bool,
     status: MirrorStatus,
     /// A connect is in flight: state lines written before its reply may predate it.
     awaiting_reply: bool,
@@ -145,6 +146,7 @@ impl MirrorSession {
     }
 
     pub fn begin(&mut self, target: &str, name: &str) {
+        self.stopping = false;
         self.status = MirrorStatus {
             phase: MirrorPhase::Connecting,
             target: Some(target.into()),
@@ -177,7 +179,8 @@ impl MirrorSession {
 
     pub fn on_state(&mut self, line: &SenderState, now_ms: u64) -> FollowUp {
         let Some(target) = self.status.target.clone() else { return FollowUp::None };
-        if !self.is_active() {
+        // A state line before the new connect reply can still describe the previous session.
+        if self.stopping || self.awaiting_reply || !self.is_active() {
             return FollowUp::None;
         }
         if let Some(stream) = line.streams.iter().find(|s| s.device_ip == target) {
@@ -205,10 +208,6 @@ impl MirrorSession {
                     }
                 }
             }
-            return FollowUp::None;
-        }
-        // The stream is gone. A line written before the connect was handled says nothing about it.
-        if self.awaiting_reply {
             return FollowUp::None;
         }
         let kind = line.errors.iter().find(|e| e.target == target).map(|e| e.kind.as_str());
@@ -408,8 +407,9 @@ impl Mirror {
     /// Removes one TV or all TVs covered by this disconnect, including any that already ended.
     pub fn stop(&self, target: Option<&str>) -> Result<MirrorSnapshot, String> {
         let (generation, epoch, rx) = self.change(|inner| {
-            let live = target.map_or_else(|| inner.targets.any_active(), |t| inner.targets.is_active(t));
-            let rx = if inner.proc.is_some() && live {
+            let rx = if inner.proc.is_some() && inner.targets.begin_stop(target) {
+                // A pending connect must not settle a later start at the same address.
+                inner.pending.retain(|_, (kind, _)| !matches!(kind, Pending::Connect(t) if target.is_none_or(|want| want == t)));
                 let (tx, rx) = mpsc::channel();
                 let request = match target {
                     Some(t) => json!({ "cmd": "disconnect", "target": t }),
@@ -826,6 +826,8 @@ if mode == "silent":
     for raw in sys.stdin: pass
     sys.exit()
 disconnect = None
+waiting = None
+after_stop = []
 tvs = {}    # target -> "pin_required" | "streaming"
 errs = {}   # target -> kind
 first = {}  # target -> (port, options) of its first connect
@@ -841,7 +843,10 @@ out(dict(type="hello", protocol=1, capabilities=dict(audio=True)))
 state()
 for raw in sys.stdin:
     req = json.loads(raw); rid = req.get("id"); cmd = req["cmd"]; tv = req.get("target")
+    if cmd == "connect" and disconnect: after_stop.append(tv)
     if cmd == "connect" and req.get("pin"):
+        if mode == "delay":
+            reply(rid); errs[tv] = "wrong_code"; continue
         reply(rid)
         if req["pin"] == "1111":
             tvs[tv] = "streaming"
@@ -875,18 +880,24 @@ for raw in sys.stdin:
             reply(rid, ok=False); continue
         if mode == "malformed":
             out(dict(type="response", id=rid, ok="true")); continue
-        if tv: tvs.pop(tv, None)
-        else: tvs.clear()
         if mode == "delay":
             disconnect = rid
-            state(); continue
+            for t in errs: tvs.pop(t, None)
+            state()
+            if waiting: reply(waiting)
+        if tv: tvs.pop(tv, None)
+        else: tvs.clear()
+        if mode == "delay": continue
         reply(rid); state()
     elif cmd == "displays":
         reply(rid, displays=[
             dict(index=0, name="\\\\.\\DISPLAY1", x=0, y=0, width=2560, height=1440, primary=True),
             dict(index=1, name="\\\\.\\DISPLAY2", x=2560, y=0, width=1920, height=1080, primary=False)])
+    elif cmd == "wait_disconnect":
+        if disconnect: reply(rid)
+        else: waiting = rid
     elif cmd == "sent_options":
-        reply(rid, options=sent)
+        reply(rid, options=sent, after_stop=after_stop)
     elif cmd == "crash":
         sys.exit(3)
 "#;
@@ -936,6 +947,12 @@ for raw in sys.stdin:
         sender
     }
 
+    fn ask_sender(mirror: &Mirror, cmd: &str) -> Value {
+        let (tx, reply) = mpsc::channel();
+        mirror.change(|inner| mirror.write(inner, json!({ "cmd": cmd }), Pending::Reply, Some(tx))).unwrap();
+        reply.recv_timeout(REPLY_TIMEOUT).unwrap()
+    }
+
     #[test]
     fn stop_all_leaves_a_tv_added_before_the_reply() {
         let sender = sender_mode("delay");
@@ -944,10 +961,34 @@ for raw in sys.stdin:
         wait_for(&rx, "code", |s| phase(s, TV) == Some(MirrorPhase::Code));
         let stopping = mirror.clone();
         let stop = thread::spawn(move || stopping.stop(None).unwrap());
-        wait_for(&rx, "disconnect received", |s| phase(s, TV) == Some(MirrorPhase::Error));
+        ask_sender(&mirror, "wait_disconnect");
         mirror.start(&sender, "office", None, "Office", json!({})).unwrap();
         let left = stop.join().unwrap().targets;
         assert_eq!((phase(&left, TV), phase(&left, "office")), (None, Some(MirrorPhase::Code)));
+        mirror.shutdown();
+    }
+
+    #[test]
+    fn only_an_explicit_start_can_connect_while_stop_waits_for_confirmation() {
+        let mut sender = fake_sender("stop-codes");
+        sender.args.push("delay".into());
+        let (mirror, rx) = watched();
+        mirror.start(&sender, TV, None, "Den", json!({})).unwrap();
+        mirror.start(&sender, "office", None, "Office", json!({})).unwrap();
+        wait_for(&rx, "both prompts", |s| phase(s, TV) == Some(MirrorPhase::Code) && phase(s, "office") == Some(MirrorPhase::Code));
+        // The sender reports this wrong code only once it receives the disconnect.
+        mirror.submit_code(Some("office"), "0000").unwrap();
+        let stopping = mirror.clone();
+        let stop = thread::spawn(move || stopping.stop(None).unwrap());
+        ask_sender(&mirror, "wait_disconnect");
+        let code = mirror.submit_code(Some(TV), "1111");
+        let sent = ask_sender(&mirror, "sent_options");
+        assert_eq!(sent["after_stop"], json!([]));
+        assert!(code.is_err());
+        mirror.start(&sender, TV, None, "Den", json!({})).unwrap();
+        let left = stop.join().unwrap().targets;
+        assert_eq!((phase(&left, TV), phase(&left, "office")), (Some(MirrorPhase::Code), None));
+        assert_eq!(ask_sender(&mirror, "sent_options")["after_stop"], json!([TV]));
         mirror.shutdown();
     }
 
@@ -1110,11 +1151,7 @@ for raw in sys.stdin:
         wait_for(&rx, "code prompt", |s| phase(s, "127.0.0.1") == Some(MirrorPhase::Code));
         mirror.submit_code(Some("127.0.0.1"), "0000").unwrap();
         wait_for(&rx, "second prompt", |s| of(s, "127.0.0.1").is_some_and(|t| t.phase == MirrorPhase::Code && t.message.is_some()));
-        let (tx, reply) = mpsc::channel();
-        let mut inner = mirror.inner.lock().unwrap();
-        mirror.write(&mut inner, json!({ "cmd": "sent_options" }), Pending::Reply, Some(tx)).unwrap();
-        drop(inner);
-        assert_eq!(reply.recv_timeout(REPLY_TIMEOUT).unwrap()["options"], json!([options, options]));
+        assert_eq!(ask_sender(&mirror, "sent_options")["options"], json!([options, options]));
         mirror.shutdown();
     }
 

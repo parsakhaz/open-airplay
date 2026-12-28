@@ -137,7 +137,11 @@ if (typeof window !== "undefined" && window.__TAURI__) window.OapCast = (() => {
 
   function onCastEvent(identifier, id, msg) {
     if (castOf(identifier).id !== id) return; // a newer cast on this device replaced this one
-    if (!FINAL.has(msg.event) && (msg.event !== "playing" || castOf(identifier).state === "stopping")) return;
+    if (castOf(identifier).state === "stopping") {
+      if (FINAL.has(msg.event)) retire(identifier, id, { state: "idle", message: "" });
+      return;
+    }
+    if (!FINAL.has(msg.event) && msg.event !== "playing") return;
     clearTimer(identifier);
     switch (msg.event) {
       case "playing": return update(identifier, { state: "playing" });
