@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::dacp::Remote;
 use crate::engine::{EngineEvent, ReceiverSettings};
-use crate::supervisor::SupervisorEvent;
+use crate::supervisor::EventKind;
 
 /// What the receiver is doing, as the UI shows it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -29,7 +29,7 @@ pub enum Phase {
     Error,
 }
 
-/// Restarts in a row that may fail (exit before announcing the receiver) before it needs attention.
+/// Short runs in a row before the receiver needs attention.
 pub const MAX_FAILED_RESTARTS: u32 = 3;
 
 /// What a phone playing audio to this PC is playing. Fields the phone didn't send are None.
@@ -86,7 +86,7 @@ pub struct ReceiverStatus {
     pub notice: Option<String>,
     /// Saved settings wait for the live session to end before the receiver restarts with them.
     pub settings_pending: bool,
-    /// Engine exits since the receiver last announced itself.
+    /// Consecutive failures since the last stable run.
     #[serde(skip)]
     pub failed_starts: u32,
 }
@@ -164,13 +164,16 @@ pub fn end_session(status: &mut ReceiverStatus) {
     status.remote = None;
 }
 
-pub fn apply_event(status: &mut ReceiverStatus, event: &SupervisorEvent) {
+pub fn apply_event(status: &mut ReceiverStatus, event: &EventKind) {
     match event {
-        SupervisorEvent::Started { .. } => {
+        EventKind::Started { .. } => {
             status.running = true;
             status.last_error = None;
         }
-        SupervisorEvent::Exited { .. } => {
+        EventKind::Exited { stable, .. } => {
+            if *stable {
+                status.failed_starts = 0;
+            }
             status.running = false;
             status.advertised = false;
             end_session(status);
@@ -178,17 +181,16 @@ pub fn apply_event(status: &mut ReceiverStatus, event: &SupervisorEvent) {
                 unexpected_stop(status, "The receiver keeps closing unexpectedly.");
             }
         }
-        SupervisorEvent::SpawnFailed { .. } => {
+        EventKind::SpawnFailed { .. } => {
             status.running = false;
             if status.wanted {
                 unexpected_stop(status, "The receiver couldn't start. Reinstalling open-airplay may help.");
             }
         }
-        SupervisorEvent::Engine { event } => match event {
+        EventKind::Engine { event } => match event {
             EngineEvent::Advertised => {
                 status.advertised = true;
                 status.restart_reason = None;
-                status.failed_starts = 0;
             }
             EngineEvent::ConnectionRequest { name, model, device_id } => {
                 status.last_device = Some(format!("{name} ({model})"));
@@ -277,7 +279,7 @@ pub fn apply_event(status: &mut ReceiverStatus, event: &SupervisorEvent) {
                 status.notice = Some("Something went wrong with the connection. If it keeps happening, turn receiving off and on.".into());
             }
         },
-        SupervisorEvent::Log { .. } => {}
+        EventKind::Log { .. } => {}
     }
     status.phase = phase(status);
 }
@@ -330,8 +332,8 @@ mod tests {
         ReceiverStatus { wanted: true, running: true, advertised, ..Default::default() }
     }
 
-    fn engine(event: EngineEvent) -> SupervisorEvent {
-        SupervisorEvent::Engine { event }
+    fn engine(event: EngineEvent) -> EventKind {
+        EventKind::Engine { event }
     }
 
     #[test]
@@ -381,10 +383,10 @@ mod tests {
     #[test]
     fn an_unexpected_exit_restarts_but_a_requested_stop_does_not() {
         let mut s = running(true);
-        apply_event(&mut s, &SupervisorEvent::Exited { code: Some(1) });
+        apply_event(&mut s, &EventKind::Exited { code: Some(1), stable: false });
         assert_eq!(s.phase, Phase::Restarting);
         let mut stopped = ReceiverStatus { wanted: false, running: true, ..Default::default() };
-        apply_event(&mut stopped, &SupervisorEvent::Exited { code: Some(1) });
+        apply_event(&mut stopped, &EventKind::Exited { code: Some(1), stable: false });
         assert_eq!(stopped.phase, Phase::Stopped);
     }
 
@@ -399,7 +401,7 @@ mod tests {
     fn log_lines_publish_nothing() {
         let (hub, _) = starting_hub();
         for n in 0..200 {
-            let log = SupervisorEvent::Log { line: format!("raop_rtp_mirror: frame {n}") };
+            let log = EventKind::Log { line: format!("raop_rtp_mirror: frame {n}") };
             assert_eq!(hub.update(|s| apply_event(s, &log)), None);
         }
     }
@@ -420,7 +422,7 @@ mod tests {
         assert_eq!(first.seq, 1);
         let second = hub.update(|s| apply_event(s, &engine(EngineEvent::Advertised))).unwrap();
         assert_eq!((second.seq, second.phase), (2, Phase::Ready));
-        assert_eq!(hub.update(|s| apply_event(s, &SupervisorEvent::Log { line: "x".into() })), None);
+        assert_eq!(hub.update(|s| apply_event(s, &EventKind::Log { line: "x".into() })), None);
         // A command reply reads the same numbered snapshot, so it can never outrank a later push.
         assert_eq!(hub.snapshot(), second);
         let third = hub.update(|s| apply_event(s, &engine(EngineEvent::Pin { code: "1234".into() }))).unwrap();
@@ -430,11 +432,11 @@ mod tests {
     #[test]
     fn a_crash_restarts_with_a_reason_and_no_exit_code() {
         let mut s = running(true);
-        apply_event(&mut s, &SupervisorEvent::Exited { code: Some(1) });
+        apply_event(&mut s, &EventKind::Exited { code: Some(1), stable: false });
         assert_eq!(s.phase, Phase::Restarting);
         assert_eq!(s.restart_reason.as_deref(), Some("the receiver closed unexpectedly"));
         assert_eq!(s.last_error, None);
-        apply_event(&mut s, &SupervisorEvent::Started { pid: 7 });
+        apply_event(&mut s, &EventKind::Started { pid: 7 });
         assert_eq!(s.phase, Phase::Restarting);
         apply_event(&mut s, &engine(EngineEvent::Advertised));
         assert_eq!((s.phase, s.restart_reason.clone()), (Phase::Ready, None));
@@ -445,9 +447,9 @@ mod tests {
         let mut s = running(true);
         for _ in 0..=MAX_FAILED_RESTARTS {
             assert_ne!(s.phase, Phase::Error);
-            apply_event(&mut s, &SupervisorEvent::Exited { code: Some(1) });
+            apply_event(&mut s, &EventKind::Exited { code: Some(1), stable: false });
             if s.phase != Phase::Error {
-                apply_event(&mut s, &SupervisorEvent::Started { pid: 7 });
+                apply_event(&mut s, &EventKind::Started { pid: 7 });
             }
         }
         assert_eq!(s.phase, Phase::Error);
@@ -456,21 +458,29 @@ mod tests {
     }
 
     #[test]
-    fn an_advertisement_resets_the_failure_count() {
-        let mut s = running(true);
-        for _ in 0..10 {
-            apply_event(&mut s, &SupervisorEvent::Exited { code: Some(1) });
-            apply_event(&mut s, &SupervisorEvent::Started { pid: 7 });
+    fn advertising_briefly_cannot_keep_a_crash_loop_alive() {
+        let mut s = running(false);
+        for _ in 0..=MAX_FAILED_RESTARTS {
+            apply_event(&mut s, &EventKind::Started { pid: 7 });
             apply_event(&mut s, &engine(EngineEvent::Advertised));
+            apply_event(&mut s, &EventKind::Exited { code: Some(1), stable: false });
         }
-        assert_eq!(s.phase, Phase::Ready);
+        assert_eq!(s.phase, Phase::Error);
+    }
+
+    #[test]
+    fn a_stable_run_restores_the_restart_budget() {
+        let mut s = running(true);
+        s.failed_starts = MAX_FAILED_RESTARTS;
+        apply_event(&mut s, &EventKind::Exited { code: None, stable: true });
+        assert_eq!((s.phase, s.failed_starts), (Phase::Restarting, 1));
     }
 
     #[test]
     fn a_restart_for_a_network_change_says_so_until_ready() {
         let mut s = ReceiverStatus { wanted: true, restart_reason: Some("the network changed".into()), ..Default::default() };
         assert_eq!(phase(&s), Phase::Restarting);
-        apply_event(&mut s, &SupervisorEvent::Started { pid: 7 });
+        apply_event(&mut s, &EventKind::Started { pid: 7 });
         assert_eq!(s.phase, Phase::Restarting);
         apply_event(&mut s, &engine(EngineEvent::Advertised));
         assert_eq!(s.phase, Phase::Ready);
@@ -531,11 +541,11 @@ mod tests {
         s
     }
 
-    fn track(title: &str, artist: &str, album: &str) -> SupervisorEvent {
+    fn track(title: &str, artist: &str, album: &str) -> EventKind {
         engine(EngineEvent::Track { title: title.into(), artist: artist.into(), album: album.into() })
     }
 
-    fn request(name: &str, id: &str) -> SupervisorEvent {
+    fn request(name: &str, id: &str) -> EventKind {
         engine(EngineEvent::ConnectionRequest { name: name.into(), model: "iPhone16,1".into(), device_id: id.into() })
     }
 

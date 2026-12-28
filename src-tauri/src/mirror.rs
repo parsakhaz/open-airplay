@@ -71,7 +71,6 @@ impl MirrorSnapshot {
 /// The parts of the sender's status line the app uses (docs/control-protocol.md).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SenderState {
-    #[serde(default)]
     pub state: String,
     #[serde(default)]
     pub streams: Vec<SenderStream>,
@@ -94,9 +93,7 @@ pub struct SenderError {
 pub struct SenderStream {
     #[serde(default)]
     pub device: String,
-    #[serde(default)]
     pub device_ip: String,
-    #[serde(default)]
     pub state: String,
     #[serde(default)]
     pub credential_kind: String,
@@ -126,6 +123,8 @@ pub enum FollowUp {
 /// One mirroring session, driven by the sender's lines. Pure: no process, no clock beyond `now_ms`.
 #[derive(Debug, Default)]
 pub struct MirrorSession {
+    pub(crate) epoch: u64,
+    pub(crate) stopping: bool,
     status: MirrorStatus,
     /// A connect is in flight: state lines written before its reply may predate it.
     awaiting_reply: bool,
@@ -147,6 +146,7 @@ impl MirrorSession {
     }
 
     pub fn begin(&mut self, target: &str, name: &str) {
+        self.stopping = false;
         self.status = MirrorStatus {
             phase: MirrorPhase::Connecting,
             target: Some(target.into()),
@@ -179,7 +179,8 @@ impl MirrorSession {
 
     pub fn on_state(&mut self, line: &SenderState, now_ms: u64) -> FollowUp {
         let Some(target) = self.status.target.clone() else { return FollowUp::None };
-        if !self.is_active() {
+        // A state line before the new connect reply can still describe the previous session.
+        if self.stopping || self.awaiting_reply || !self.is_active() {
             return FollowUp::None;
         }
         if let Some(stream) = line.streams.iter().find(|s| s.device_ip == target) {
@@ -207,10 +208,6 @@ impl MirrorSession {
                     }
                 }
             }
-            return FollowUp::None;
-        }
-        // The stream is gone. A line written before the connect was handled says nothing about it.
-        if self.awaiting_reply {
             return FollowUp::None;
         }
         let kind = line.errors.iter().find(|e| e.target == target).map(|e| e.kind.as_str());
@@ -331,7 +328,6 @@ enum Pending {
 struct Proc {
     child: Child,
     stdin: ChildStdin,
-    generation: u64,
 }
 
 #[derive(Default)]
@@ -341,12 +337,13 @@ struct Inner {
     targets: MirrorTargets,
     next_id: u64,
     pending: HashMap<u64, (Pending, Option<mpsc::Sender<Value>>)>,
-    published: Option<MirrorSnapshot>,
+    published: MirrorSnapshot,
+    publishing: bool,
     /// Each TV's connect request (port, options), sent again after a wrong code.
     connects: HashMap<String, Value>,
     /// From the running sender's hello line; None until it arrives.
     capabilities: Option<SenderCapabilities>,
-    hello_waiters: Vec<mpsc::Sender<SenderCapabilities>>,
+    hello_waiters: HashMap<u64, mpsc::Sender<SenderCapabilities>>,
 }
 
 type OnStatus = Arc<dyn Fn(&MirrorSnapshot) + Send + Sync>;
@@ -373,114 +370,100 @@ impl Mirror {
     /// Starts mirroring to the TV at `target` with the connect `options` object
     /// (docs/control-protocol.md), alongside any TVs already mirroring.
     pub fn start(&self, sender: &SenderCommand, target: &str, port: Option<u16>, name: &str, options: Value) -> Result<MirrorSnapshot, String> {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.targets.is_active(target) {
-            // Refused with "Already mirroring to <TV>."
+        self.change(|inner| {
+            self.ensure_running(inner, sender)?;
             inner.targets.begin(target, name)?;
-        }
-        self.ensure_running(&mut inner, sender)?;
-        inner.targets.begin(target, name)?;
-        let mut request = json!({ "cmd": "connect", "target": target });
-        if let Some(port) = port {
-            request["port"] = json!(port);
-        }
-        if options.as_object().is_some_and(|o| !o.is_empty()) {
-            request["options"] = options.clone();
-        }
-        inner.connects.insert(target.to_string(), request.clone());
-        if let Err(e) = self.write(&mut inner, request, Pending::Connect(target.to_string()), None) {
-            inner.targets.sender_exited();
-            self.publish(&mut inner);
-            return Err(e);
-        }
-        self.publish(&mut inner);
-        Ok(MirrorSnapshot::of(&inner.targets))
+            let mut request = json!({ "cmd": "connect", "target": target });
+            if let Some(port) = port {
+                request["port"] = json!(port);
+            }
+            if options.as_object().is_some_and(|o| !o.is_empty()) {
+                request["options"] = options;
+            }
+            inner.connects.insert(target.to_string(), request.clone());
+            self.write(inner, request, Pending::Connect(target.to_string()), None)?;
+            Ok(MirrorSnapshot::of(&inner.targets))
+        })
     }
 
     /// Sends the code a TV shows (or its password). Without `target`, to the one TV asking.
     pub fn submit_code(&self, target: Option<&str>, code: &str) -> Result<MirrorSnapshot, String> {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(target) = inner.targets.asking_for_code(target) else {
-            return Err("The TV isn't asking for a code right now.".into());
-        };
-        let code = code.trim();
-        if code.is_empty() {
-            return Err("Enter the code shown on the TV.".into());
-        }
-        if let Some(session) = inner.targets.get_mut(&target) {
-            session.code_sent();
-        }
-        self.write(&mut inner, json!({ "cmd": "connect", "target": target, "pin": code }), Pending::Reply, None)?;
-        self.publish(&mut inner);
-        Ok(MirrorSnapshot::of(&inner.targets))
-    }
-
-    /// Removes one TV from the mirror, or every TV (Stop all) when `target` is None. Returns once the
-    /// sender has torn it down. A TV that already failed or ended is just taken off the list.
-    pub fn stop(&self, target: Option<&str>) -> Result<MirrorSnapshot, String> {
-        let rx = {
-            let mut inner = self.inner.lock().unwrap();
-            let live = match target {
-                Some(t) => inner.targets.is_active(t),
-                None => inner.targets.any_active(),
+        self.change(|inner| {
+            let Some(target) = inner.targets.asking_for_code(target) else {
+                return Err("The TV isn't asking for a code right now.".into());
             };
-            if inner.proc.is_none() || !live {
-                Self::forget(&mut inner, target);
-                self.publish(&mut inner);
-                return Ok(MirrorSnapshot::of(&inner.targets));
+            let code = code.trim();
+            if code.is_empty() {
+                return Err("Enter the code shown on the TV.".into());
             }
-            let (tx, rx) = mpsc::channel();
-            let request = match target {
-                Some(t) => json!({ "cmd": "disconnect", "target": t }),
-                None => json!({ "cmd": "disconnect" }),
-            };
-            self.write(&mut inner, request, Pending::Reply, Some(tx))?;
-            rx
-        };
-        let reply = rx.recv_timeout(REPLY_TIMEOUT);
-        let mut inner = self.inner.lock().unwrap();
-        if reply.is_err() {
-            // No answer: end the process so nothing keeps sending this PC's screen.
-            Self::kill(&mut inner);
-            inner.targets.sender_exited();
-        }
-        Self::forget(&mut inner, target);
-        self.publish(&mut inner);
-        Ok(MirrorSnapshot::of(&inner.targets))
+            if let Some(session) = inner.targets.get_mut(&target) {
+                session.code_sent();
+            }
+            self.write(inner, json!({ "cmd": "connect", "target": target, "pin": code }), Pending::Reply, None)?;
+            Ok(MirrorSnapshot::of(&inner.targets))
+        })
     }
 
-    fn forget(inner: &mut Inner, target: Option<&str>) {
-        match target {
-            Some(t) => inner.targets.remove(t),
-            None => inner.targets.remove_all(),
-        }
+    /// Removes one TV or all TVs covered by this disconnect, including any that already ended.
+    pub fn stop(&self, target: Option<&str>) -> Result<MirrorSnapshot, String> {
+        let (generation, epoch, rx) = self.change(|inner| {
+            let rx = if inner.proc.is_some() && inner.targets.begin_stop(target) {
+                // A pending connect must not settle a later start at the same address.
+                inner.pending.retain(|_, (kind, _)| !matches!(kind, Pending::Connect(t) if target.is_none_or(|want| want == t)));
+                let (tx, rx) = mpsc::channel();
+                let request = match target {
+                    Some(t) => json!({ "cmd": "disconnect", "target": t }),
+                    None => json!({ "cmd": "disconnect" }),
+                };
+                self.write(inner, request, Pending::Reply, Some(tx))?;
+                Some(rx)
+            } else {
+                None
+            };
+            Ok::<_, String>((inner.generation, inner.targets.epoch(), rx))
+        })?;
+        let failed = rx.is_some_and(|rx| !rx.recv_timeout(REPLY_TIMEOUT).is_ok_and(|reply| reply["ok"] == true));
+        self.change(|inner| {
+            if failed && inner.generation == generation {
+                // Without confirmation the sender may still be streaming.
+                Self::kill(inner);
+            }
+            inner.targets.remove_through(target, epoch);
+            inner.connects.retain(|t, _| inner.targets.is_active(t));
+            Ok(MirrorSnapshot::of(&inner.targets))
+        })
     }
 
     /// What the sender can do, from its hello line. Starts the sender if needed.
     pub fn capabilities(&self, sender: &SenderCommand) -> Result<SenderCapabilities, String> {
-        let rx = {
-            let mut inner = self.inner.lock().unwrap();
-            self.ensure_running(&mut inner, sender)?;
+        let (tx, rx) = mpsc::channel();
+        let id = self.change(|inner| {
+            self.ensure_running(inner, sender)?;
             if let Some(caps) = inner.capabilities {
-                return Ok(caps);
+                let _ = tx.send(caps);
+            } else {
+                inner.next_id += 1;
+                inner.hello_waiters.insert(inner.next_id, tx);
             }
-            let (tx, rx) = mpsc::channel();
-            inner.hello_waiters.push(tx);
-            rx
-        };
-        rx.recv_timeout(REPLY_TIMEOUT).map_err(|_| "Mirroring didn't start. Try again.".into())
+            Ok::<_, String>(inner.next_id)
+        })?;
+        rx.recv_timeout(REPLY_TIMEOUT).map_err(|_| {
+            self.inner.lock().unwrap().hello_waiters.remove(&id);
+            "Mirroring didn't start. Try again.".to_string()
+        })
     }
 
     /// The displays this PC can mirror.
     pub fn displays(&self, sender: &SenderCommand) -> Result<Vec<Display>, String> {
-        let rx = {
-            let mut inner = self.inner.lock().unwrap();
-            self.ensure_running(&mut inner, sender)?;
-            let (tx, rx) = mpsc::channel();
-            self.write(&mut inner, json!({ "cmd": "displays" }), Pending::Reply, Some(tx))?;
-            rx
-        };
-        let reply = rx.recv_timeout(REPLY_TIMEOUT).map_err(|_| "Couldn't list this PC's displays.".to_string())?;
+        let (tx, rx) = mpsc::channel();
+        let id = self.change(|inner| {
+            self.ensure_running(inner, sender)?;
+            self.write(inner, json!({ "cmd": "displays" }), Pending::Reply, Some(tx))
+        })?;
+        let reply = rx.recv_timeout(REPLY_TIMEOUT).map_err(|_| {
+            self.inner.lock().unwrap().pending.remove(&id);
+            "Couldn't list this PC's displays.".to_string()
+        })?;
         if reply["ok"] != json!(true) {
             return Err("Couldn't list this PC's displays.".into());
         }
@@ -489,7 +472,7 @@ impl Mirror {
 
     /// Stops the sender process (app exit). Closing stdin lets it end streams cleanly first.
     pub fn shutdown(&self) {
-        let proc = self.inner.lock().unwrap().proc.take();
+        let proc = self.change(Self::detach);
         if let Some(mut proc) = proc {
             drop(proc.stdin);
             for _ in 0..40 {
@@ -503,23 +486,44 @@ impl Mirror {
         }
     }
 
+    fn detach(inner: &mut Inner) -> Option<Proc> {
+        inner.generation += 1;
+        inner.pending.clear();
+        inner.hello_waiters.clear();
+        inner.capabilities = None;
+        inner.connects.clear();
+        inner.targets.sender_exited();
+        inner.proc.take()
+    }
+
     fn kill(inner: &mut Inner) {
-        if let Some(mut proc) = inner.proc.take() {
+        if let Some(mut proc) = Self::detach(inner) {
             let _ = proc.child.kill();
             let _ = proc.child.wait();
         }
-        inner.pending.clear();
     }
 
-    fn publish(&self, inner: &mut Inner) {
-        let snapshot = MirrorSnapshot::of(&inner.targets);
-        if inner.published.as_ref() != Some(&snapshot) {
+    /// Publish even on an error. A change during the callback leaves the newest snapshot
+    /// for this publisher to deliver next, so callbacks can safely call back into Mirror.
+    fn change<T>(&self, change: impl FnOnce(&mut Inner) -> T) -> T {
+        let mut inner = self.inner.lock().unwrap();
+        let result = change(&mut inner);
+        while !inner.publishing {
+            let snapshot = MirrorSnapshot::of(&inner.targets);
+            if inner.published == snapshot {
+                break;
+            }
+            inner.published = snapshot.clone();
+            inner.publishing = true;
+            drop(inner);
             (self.on_status)(&snapshot);
-            inner.published = Some(snapshot);
+            inner = self.inner.lock().unwrap();
+            inner.publishing = false;
         }
+        result
     }
 
-    fn write(&self, inner: &mut Inner, mut request: Value, kind: Pending, reply: Option<mpsc::Sender<Value>>) -> Result<(), String> {
+    fn write(&self, inner: &mut Inner, mut request: Value, kind: Pending, reply: Option<mpsc::Sender<Value>>) -> Result<u64, String> {
         inner.next_id += 1;
         let id = inner.next_id;
         request["id"] = json!(id);
@@ -530,7 +534,7 @@ impl Mirror {
             return Err("Mirroring stopped unexpectedly. Try again.".into());
         }
         inner.pending.insert(id, (kind, reply));
-        Ok(())
+        Ok(id)
     }
 
     fn ensure_running(&self, inner: &mut Inner, sender: &SenderCommand) -> Result<(), String> {
@@ -538,7 +542,7 @@ impl Mirror {
             if matches!(proc.child.try_wait(), Ok(None)) {
                 return Ok(());
             }
-            inner.proc = None;
+            Self::kill(inner);
         }
         let mut c = Command::new(&sender.program);
         let log = sender.log.as_deref().and_then(crate::rotating_log::shared);
@@ -565,7 +569,7 @@ impl Mirror {
         }
         inner.generation += 1;
         let generation = inner.generation;
-        inner.proc = Some(Proc { child, stdin, generation });
+        inner.proc = Some(Proc { child, stdin });
         inner.capabilities = None;
         let this = self.clone();
         thread::spawn(move || this.read_lines(stdout, generation));
@@ -578,18 +582,21 @@ impl Mirror {
         for line in reader.lines() {
             let Ok(line) = line else { break };
             let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-            let mut inner = self.inner.lock().unwrap();
-            if inner.proc.as_ref().map(|p| p.generation) != Some(generation) {
+            if !self.change(|inner| {
+                if inner.generation != generation {
+                    return false;
+                }
+                self.handle(inner, message);
+                true
+            }) {
                 return;
             }
-            self.handle(&mut inner, message);
         }
-        let mut inner = self.inner.lock().unwrap();
-        if inner.proc.as_ref().map(|p| p.generation) == Some(generation) {
-            Self::kill(&mut inner);
-            inner.targets.sender_exited();
-            self.publish(&mut inner);
-        }
+        self.change(|inner| {
+            if inner.generation == generation {
+                Self::kill(inner);
+            }
+        });
     }
 
     fn handle(&self, inner: &mut Inner, message: Value) {
@@ -598,7 +605,7 @@ impl Mirror {
                 // Older senders announce no capabilities: nothing optional.
                 let caps: SenderCapabilities = serde_json::from_value(message["capabilities"].clone()).unwrap_or_default();
                 inner.capabilities = Some(caps);
-                for waiter in inner.hello_waiters.drain(..) {
+                for (_, waiter) in inner.hello_waiters.drain() {
                     let _ = waiter.send(caps);
                 }
                 false
@@ -612,11 +619,13 @@ impl Mirror {
                         inner.targets.connect_replied(&target, ok, message["error_kind"].as_str().unwrap_or(""));
                         if ok {
                             // A connect that fails before the next state line would otherwise go unseen.
-                            let _ = self.write(inner, json!({ "cmd": "status" }), Pending::State, None);
+                            if self.write(inner, json!({ "cmd": "status" }), Pending::State, None).is_err() {
+                                return;
+                            }
                         }
                         false
                     }
-                    Some((Pending::State, _)) => true,
+                    Some((Pending::State, _)) => message["ok"] == true,
                     Some((Pending::Reply, reply)) => {
                         if let Some(reply) = reply {
                             let _ = reply.send(message.clone());
@@ -629,18 +638,20 @@ impl Mirror {
             _ => false,
         };
         if state_line {
-            let state: SenderState = serde_json::from_value(message).unwrap_or_default();
+            let Ok(state) = serde_json::from_value::<SenderState>(message) else { return };
+            if state.state != "idle" && state.streams.is_empty() {
+                return;
+            }
             for target in inner.targets.on_state(&state, (self.now_ms)()) {
                 if let Some(session) = inner.targets.get_mut(&target) {
                     session.reconnecting();
                 }
                 let request = inner.connects.get(&target).cloned().unwrap_or_else(|| json!({ "cmd": "connect", "target": target }));
                 if self.write(inner, request, Pending::Connect(target), None).is_err() {
-                    inner.targets.sender_exited();
+                    return;
                 }
             }
         }
-        self.publish(inner);
     }
 }
 
@@ -810,6 +821,13 @@ mod tests {
     const FAKE_SENDER: &str = r#"
 import json, sys
 def out(o): print(json.dumps(o), flush=True)
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+if mode == "silent":
+    for raw in sys.stdin: pass
+    sys.exit()
+disconnect = None
+waiting = None
+after_stop = []
 tvs = {}    # target -> "pin_required" | "streaming"
 errs = {}   # target -> kind
 first = {}  # target -> (port, options) of its first connect
@@ -825,7 +843,10 @@ out(dict(type="hello", protocol=1, capabilities=dict(audio=True)))
 state()
 for raw in sys.stdin:
     req = json.loads(raw); rid = req.get("id"); cmd = req["cmd"]; tv = req.get("target")
+    if cmd == "connect" and disconnect: after_stop.append(tv)
     if cmd == "connect" and req.get("pin"):
+        if mode == "delay":
+            reply(rid); errs[tv] = "wrong_code"; continue
         reply(rid)
         if req["pin"] == "1111":
             tvs[tv] = "streaming"
@@ -841,19 +862,42 @@ for raw in sys.stdin:
         if first.setdefault(tv, asked) != asked:
             reply(rid); errs[tv] = "unreachable"; state(); continue
         errs.pop(tv, None); tvs[tv] = "pin_required"
+        if mode == "broken":
+            import os, time
+            os.close(0)
+            reply(rid)
+            time.sleep(30)
         reply(rid); state()
+        if disconnect: reply(disconnect)
     elif cmd == "status":
-        reply(rid)
+        if mode == "bad-status":
+            reply(rid, streams="invalid")
+        elif mode == "failed-status":
+            reply(rid, ok=False, state="idle", streams=[])
+        else: reply(rid)
     elif cmd == "disconnect":
+        if mode == "refuse":
+            reply(rid, ok=False); continue
+        if mode == "malformed":
+            out(dict(type="response", id=rid, ok="true")); continue
+        if mode == "delay":
+            disconnect = rid
+            for t in errs: tvs.pop(t, None)
+            state()
+            if waiting: reply(waiting)
         if tv: tvs.pop(tv, None)
         else: tvs.clear()
+        if mode == "delay": continue
         reply(rid); state()
     elif cmd == "displays":
         reply(rid, displays=[
             dict(index=0, name="\\\\.\\DISPLAY1", x=0, y=0, width=2560, height=1440, primary=True),
             dict(index=1, name="\\\\.\\DISPLAY2", x=2560, y=0, width=1920, height=1080, primary=False)])
+    elif cmd == "wait_disconnect":
+        if disconnect: reply(rid)
+        else: waiting = rid
     elif cmd == "sent_options":
-        reply(rid, options=sent)
+        reply(rid, options=sent, after_stop=after_stop)
     elif cmd == "crash":
         sys.exit(3)
 "#;
@@ -895,6 +939,149 @@ for raw in sys.stdin:
 
     fn phase(list: &Statuses, target: &str) -> Option<MirrorPhase> {
         of(list, target).map(|s| s.phase)
+    }
+
+    fn sender_mode(mode: &str) -> SenderCommand {
+        let mut sender = fake_sender(mode);
+        sender.args.push(mode.into());
+        sender
+    }
+
+    fn ask_sender(mirror: &Mirror, cmd: &str) -> Value {
+        let (tx, reply) = mpsc::channel();
+        mirror.change(|inner| mirror.write(inner, json!({ "cmd": cmd }), Pending::Reply, Some(tx))).unwrap();
+        reply.recv_timeout(REPLY_TIMEOUT).unwrap()
+    }
+
+    #[test]
+    fn stop_all_leaves_a_tv_added_before_the_reply() {
+        let sender = sender_mode("delay");
+        let (mirror, rx) = watched();
+        mirror.start(&sender, TV, None, "Den", json!({})).unwrap();
+        wait_for(&rx, "code", |s| phase(s, TV) == Some(MirrorPhase::Code));
+        let stopping = mirror.clone();
+        let stop = thread::spawn(move || stopping.stop(None).unwrap());
+        ask_sender(&mirror, "wait_disconnect");
+        mirror.start(&sender, "office", None, "Office", json!({})).unwrap();
+        let left = stop.join().unwrap().targets;
+        assert_eq!((phase(&left, TV), phase(&left, "office")), (None, Some(MirrorPhase::Code)));
+        mirror.shutdown();
+    }
+
+    #[test]
+    fn only_an_explicit_start_can_connect_while_stop_waits_for_confirmation() {
+        let mut sender = fake_sender("stop-codes");
+        sender.args.push("delay".into());
+        let (mirror, rx) = watched();
+        mirror.start(&sender, TV, None, "Den", json!({})).unwrap();
+        mirror.start(&sender, "office", None, "Office", json!({})).unwrap();
+        wait_for(&rx, "both prompts", |s| phase(s, TV) == Some(MirrorPhase::Code) && phase(s, "office") == Some(MirrorPhase::Code));
+        // The sender reports this wrong code only once it receives the disconnect.
+        mirror.submit_code(Some("office"), "0000").unwrap();
+        let stopping = mirror.clone();
+        let stop = thread::spawn(move || stopping.stop(None).unwrap());
+        ask_sender(&mirror, "wait_disconnect");
+        let code = mirror.submit_code(Some(TV), "1111");
+        let sent = ask_sender(&mirror, "sent_options");
+        assert_eq!(sent["after_stop"], json!([]));
+        assert!(code.is_err());
+        mirror.start(&sender, TV, None, "Den", json!({})).unwrap();
+        let left = stop.join().unwrap().targets;
+        assert_eq!((phase(&left, TV), phase(&left, "office")), (Some(MirrorPhase::Code), None));
+        assert_eq!(ask_sender(&mirror, "sent_options")["after_stop"], json!([TV]));
+        mirror.shutdown();
+    }
+
+    #[test]
+    fn unconfirmed_disconnect_ends_the_sender_and_other_streams() {
+        for mode in ["refuse", "malformed"] {
+            let sender = sender_mode(mode);
+            let (mirror, rx) = watched();
+            mirror.start(&sender, TV, None, "Den", json!({})).unwrap();
+            mirror.start(&sender, "office", None, "Office", json!({})).unwrap();
+            wait_for(&rx, "both codes", |s| phase(s, "office") == Some(MirrorPhase::Code));
+            let left = mirror.stop(Some(TV)).unwrap().targets;
+            assert_eq!(phase(&left, "office"), Some(MirrorPhase::Error));
+            assert!(mirror.inner.lock().unwrap().proc.is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_status_replies_leave_the_prompt_intact() {
+        for mode in ["bad-status", "failed-status"] {
+            let sender = sender_mode(mode);
+            let (mirror, rx) = watched();
+            mirror.start(&sender, TV, None, "Den", json!({})).unwrap();
+            wait_for(&rx, "code", |s| phase(s, TV) == Some(MirrorPhase::Code));
+            mirror.displays(&sender).unwrap(); // ordered after the status reply
+            assert_eq!(phase(&mirror.snapshot().targets, TV), Some(MirrorPhase::Code));
+            mirror.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_failed_status_write_publishes_the_failure_and_allows_a_retry() {
+        let (mirror, rx) = watched();
+        mirror.start(&sender_mode("broken"), TV, None, "Den", json!({})).unwrap();
+        wait_for(&rx, "failure", |s| phase(s, TV) == Some(MirrorPhase::Error));
+        mirror.start(&fake_sender("retry"), TV, None, "Den", json!({})).unwrap();
+        wait_for(&rx, "code", |s| phase(s, TV) == Some(MirrorPhase::Code));
+        mirror.shutdown();
+        wait_for(&rx, "shutdown", |s| phase(s, TV) == Some(MirrorPhase::Error));
+    }
+
+    #[test]
+    fn replacing_a_dead_sender_before_its_reader_sees_eof_fails_the_old_session() {
+        let (ready, code) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let mirror = Mirror::new(move |s| {
+            if phase(&s.targets, TV) == Some(MirrorPhase::Code) {
+                ready.send(()).unwrap();
+                let _ = wait.lock().unwrap().recv_timeout(REPLY_TIMEOUT);
+            }
+        }, || 7);
+        let sender = fake_sender("replace");
+        mirror.start(&sender, TV, None, "Den", json!({})).unwrap();
+        code.recv_timeout(REPLY_TIMEOUT).unwrap();
+        {
+            let mut inner = mirror.inner.lock().unwrap();
+            let child = &mut inner.proc.as_mut().unwrap().child;
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        mirror.displays(&sender).unwrap();
+        assert_eq!(phase(&mirror.snapshot().targets, TV), Some(MirrorPhase::Error));
+        drop(release);
+        mirror.shutdown();
+    }
+
+    #[test]
+    fn callbacks_can_read_the_snapshot() {
+        let owner = Arc::new(std::sync::OnceLock::<Mirror>::new());
+        let weak = Arc::downgrade(&owner);
+        let (tx, rx) = mpsc::channel();
+        let mirror = owner.get_or_init(|| Mirror::new(move |_| {
+            let _ = tx.send(weak.upgrade().unwrap().get().unwrap().snapshot());
+        }, || 7));
+        let starting = mirror.clone();
+        thread::spawn(move || starting.start(&fake_sender("reenter"), TV, None, "Den", json!({})).unwrap());
+        assert!(rx.recv_timeout(REPLY_TIMEOUT).unwrap().is_sending());
+        mirror.shutdown();
+    }
+
+    #[test]
+    fn unanswered_requests_release_their_waiters() {
+        let sender = sender_mode("silent");
+        let (mirror, _) = watched();
+        thread::scope(|scope| {
+            scope.spawn(|| assert!(mirror.capabilities(&sender).is_err()));
+            assert!(mirror.displays(&sender).is_err());
+        });
+        let inner = mirror.inner.lock().unwrap();
+        assert!(inner.hello_waiters.is_empty() && inner.pending.is_empty());
+        drop(inner);
+        mirror.shutdown();
     }
 
     #[test]
@@ -964,11 +1151,7 @@ for raw in sys.stdin:
         wait_for(&rx, "code prompt", |s| phase(s, "127.0.0.1") == Some(MirrorPhase::Code));
         mirror.submit_code(Some("127.0.0.1"), "0000").unwrap();
         wait_for(&rx, "second prompt", |s| of(s, "127.0.0.1").is_some_and(|t| t.phase == MirrorPhase::Code && t.message.is_some()));
-        let (tx, reply) = mpsc::channel();
-        let mut inner = mirror.inner.lock().unwrap();
-        mirror.write(&mut inner, json!({ "cmd": "sent_options" }), Pending::Reply, Some(tx)).unwrap();
-        drop(inner);
-        assert_eq!(reply.recv_timeout(REPLY_TIMEOUT).unwrap()["options"], json!([options, options]));
+        assert_eq!(ask_sender(&mirror, "sent_options")["options"], json!([options, options]));
         mirror.shutdown();
     }
 

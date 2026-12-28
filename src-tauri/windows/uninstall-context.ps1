@@ -34,7 +34,7 @@ function Get-LauncherVersion {
     if (-not $parent) { return '' }
     $path = (Get-CimInstance Win32_Process -Filter "ProcessId=$parent").ExecutablePath
     if (-not $path) { return '' }
-    return [string](Get-Item $path).VersionInfo.ProductVersion
+    return [string](Get-Item -LiteralPath $path -ErrorAction Stop).VersionInfo.ProductVersion
   } catch {
     return ''
   }

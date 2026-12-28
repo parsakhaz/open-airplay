@@ -49,3 +49,27 @@ test("at start, prefs that can't be read keep the defaults; after a change they 
   assert.deepEqual(store.values, { startAtLogin: false, addedDevices: [] });
   await assert.rejects(store.reload(), { message: RELOAD_FAILED });
 });
+
+test("a late save or device reload cannot undo a newer login choice", async () => {
+  const calls = [];
+  const store = createPrefs(() => new Promise((resolve, reject) => calls.push({ resolve, reject })));
+  const first = store.savePrefs(true);
+  const second = store.savePrefs(false);
+  const reload = store.reload();
+  const latest = store.savePrefs(true);
+  calls[3].resolve({ start_at_login: true });
+  assert.equal(await latest, true);
+  calls[2].resolve({ start_at_login: false, added_devices: [{ host: "den.local" }] });
+  calls[1].resolve({ start_at_login: false });
+  calls[0].reject("old failure");
+  await reload;
+  assert.equal(await second, false);
+  assert.equal(await first, false);
+  assert.deepEqual(store.values, { startAtLogin: true, addedDevices: [{ host: "den.local" }] });
+});
+
+test("the newest failed save restores the previous toggle", async () => {
+  const store = createPrefs(async () => { throw new Error("save failed"); });
+  await assert.rejects(store.savePrefs(true), /save failed/);
+  assert.equal(store.values.startAtLogin, false);
+});

@@ -5,7 +5,7 @@
 // focus and clicks survive status updates. Busy state and the mirroring clock are patched in place.
 const T = window.__TAURI__;
 const { invoke } = T.core;
-const { listen } = T.event;
+const listen = (name, handler) => T.event.listen(name, handler).catch((err) => console.warn("Panel event unavailable", name, err));
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const use = (id) => `<svg><use href="#${id}"/></svg>`;
@@ -19,11 +19,6 @@ const loadPrefs = () => prefStore.load();
 /** After a device is added or removed by address: reload the list of added devices (strictly: a
  *  failure rejects, and the add or remove step shows it) and redraw. */
 const refreshAddedDevices = OapPrefs.refresher(prefStore, () => render());
-
-async function savePrefs() {
-  const p = await invoke("set_prefs", { startAtLogin: prefs.startAtLogin });
-  prefs.startAtLogin = !!p.start_at_login;
-}
 
 // ---------- state ----------
 const ui = {
@@ -398,6 +393,7 @@ function reportHeight() {
 new ResizeObserver(reportHeight).observe($("pop-content"));
 
 function goTo(page) {
+  if (page !== ui.page) invalidateDeviceAction();
   ui.page = page;
   render();
 }
@@ -466,7 +462,7 @@ function selectDevice(identifier) {
 
 // ---------- add device by address (add-device.js) ----------
 $("page-add-device").innerHTML = AddDevice.pageHtml();
-AddDevice.mount($("page-add-device"), {
+const invalidateDeviceAction = AddDevice.mount($("page-add-device"), {
   invoke,
   scanHosts: (host) => OapCast.scan([host]),
   open: () => goTo("add-device"),
@@ -549,16 +545,12 @@ document.addEventListener("keydown", (e) => {
 
 document.addEventListener("change", async (e) => {
   if (e.target.dataset.set) return saveSettings();
-  const key = e.target.dataset.pref;
-  if (!key) return;
-  const before = prefs[key];
-  prefs[key] = e.target.checked;
+  if (e.target.dataset.pref !== "startAtLogin") return;
   try {
-    await savePrefs();
+    if (!await prefStore.savePrefs(e.target.checked)) return;
     ui.settingsNote = null;
   } catch (err) {
-    prefs[key] = before;
-    e.target.checked = before;
+    e.target.checked = prefs.startAtLogin;
     ui.settingsNote = { ok: false, text: String(err) };
   }
   render();

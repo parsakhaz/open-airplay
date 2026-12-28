@@ -3,9 +3,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,13 +13,21 @@ use serde::Serialize;
 
 use crate::engine::{parse_line, EngineEvent};
 
+/// The supervisor that owns this event, including events still queued when it stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SupervisorEvent {
+    pub run_id: u64,
+    #[serde(flatten)]
+    pub kind: EventKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SupervisorEvent {
+pub enum EventKind {
     Started { pid: u32 },
     Engine { event: EngineEvent },
     Log { line: String },
-    Exited { code: Option<i32> },
+    Exited { code: Option<i32>, stable: bool },
     SpawnFailed { message: String },
 }
 
@@ -33,6 +41,13 @@ pub struct EngineCommand {
     pub restart_delay: Duration,
 }
 
+const STABLE: Duration = Duration::from_secs(30);
+const MAX_DELAY: Duration = Duration::from_secs(60);
+
+fn retry_delay(base: Duration, failures: u32) -> Duration {
+    base.saturating_mul(1 << failures.min(31)).min(MAX_DELAY)
+}
+
 const POLL: Duration = Duration::from_millis(25);
 /// After the engine exits, how long to wait for its last output lines before reporting the exit.
 const DRAIN: Duration = Duration::from_millis(500);
@@ -44,6 +59,7 @@ const DRAIN: Duration = Duration::from_millis(500);
 /// - a delivery thread calls `on_event`. `stop()` never waits for it, so a callback that needs the
 ///   UI thread can't deadlock a UI-thread caller of `stop()`.
 pub struct Supervisor {
+    pub run_id: u64,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     /// The running engine's stdin, for control lines (engine patch 0003).
@@ -53,26 +69,32 @@ pub struct Supervisor {
 
 impl Supervisor {
     pub fn start(cmd: EngineCommand, on_event: impl Fn(SupervisorEvent) + Send + 'static) -> Self {
+        static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+        let run_id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let (events, inbox) = mpsc::channel::<SupervisorEvent>();
+        let (events, inbox) = mpsc::channel::<EventKind>();
         thread::spawn(move || {
             for event in inbox {
-                on_event(event);
+                on_event(SupervisorEvent { run_id, kind: event });
             }
         });
         let stdin: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(None));
         let (stop2, child2, stdin2) = (stop.clone(), child.clone(), stdin.clone());
         let handle = thread::spawn(move || {
+            let mut failures = 0u32;
             while !stop2.load(Ordering::SeqCst) {
-                run_once(&cmd, &stop2, &child2, &stdin2, &events);
-                let deadline = Instant::now() + cmd.restart_delay;
+                if run_once(&cmd, &stop2, &child2, &stdin2, &events) {
+                    failures = 0;
+                }
+                let deadline = Instant::now() + retry_delay(cmd.restart_delay, failures);
+                failures = failures.saturating_add(1);
                 while Instant::now() < deadline && !stop2.load(Ordering::SeqCst) {
                     thread::sleep(POLL);
                 }
             }
         });
-        Supervisor { stop, child, stdin, handle: Some(handle) }
+        Supervisor { run_id, stop, child, stdin, handle: Some(handle) }
     }
 
     /// Sends one control line to the running engine (for example `disconnect`).
@@ -110,20 +132,22 @@ impl Drop for Supervisor {
     }
 }
 
-/// One engine run: spawn, stream output, wait for exit (or kill it when stopping).
-fn run_once(cmd: &EngineCommand, stop: &AtomicBool, child: &Mutex<Option<Child>>, stdin: &Mutex<Option<ChildStdin>>, events: &Sender<SupervisorEvent>) {
+/// Runs until exit and reports whether the receiver stayed advertised for the stability window.
+fn run_once(cmd: &EngineCommand, stop: &AtomicBool, child: &Mutex<Option<Child>>, stdin: &Mutex<Option<ChildStdin>>, events: &Sender<EventKind>) -> bool {
     let mut c = match spawn(cmd) {
         Ok(c) => c,
         Err(e) => {
-            let _ = events.send(SupervisorEvent::SpawnFailed { message: e.to_string() });
-            return;
+            let _ = events.send(EventKind::SpawnFailed { message: e.to_string() });
+            return false;
         }
     };
     crate::process_guard::tie_to_app(&c);
     // The pipe is in place before anyone hears the engine started, so a control line can follow at once.
     *stdin.lock().unwrap() = c.stdin.take();
-    let _ = events.send(SupervisorEvent::Started { pid: c.id() });
-    let reader = c.stdout.take().map(|out| spawn_reader(out, events.clone()));
+    let _ = events.send(EventKind::Started { pid: c.id() });
+    let advertised = Arc::new(OnceLock::new());
+    let delivery = Arc::new(Mutex::new(Some(events.clone())));
+    let reader = c.stdout.take().map(|out| spawn_reader(out, delivery.clone(), advertised.clone()));
     *child.lock().unwrap() = Some(c);
 
     let code = loop {
@@ -140,16 +164,26 @@ fn run_once(cmd: &EngineCommand, stop: &AtomicBool, child: &Mutex<Option<Child>>
         drop(guard);
         thread::sleep(POLL);
     };
+    let exited = Instant::now();
     child.lock().unwrap().take();
     stdin.lock().unwrap().take();
     if let Some(done) = reader {
         let _ = done.recv_timeout(DRAIN);
     }
-    let _ = events.send(SupervisorEvent::Exited { code });
+    // An inherited pipe can outlive the engine. Serialize the last send with closing this
+    // attempt's delivery path so even a buffered line cannot follow Exited.
+    delivery.lock().unwrap().take();
+    let stable = advertised.get().is_some_and(|start| exited.duration_since(*start) >= STABLE);
+    let _ = events.send(EventKind::Exited { code, stable });
+    stable
 }
 
 /// Reads engine output line by line until EOF or a read error. Returns a channel that closes when done.
-fn spawn_reader(out: impl Read + Send + 'static, events: Sender<SupervisorEvent>) -> mpsc::Receiver<()> {
+fn spawn_reader(
+    out: impl Read + Send + 'static,
+    delivery: Arc<Mutex<Option<Sender<EventKind>>>>,
+    advertised: Arc<OnceLock<Instant>>,
+) -> mpsc::Receiver<()> {
     let (done_tx, done_rx) = mpsc::channel::<()>();
     thread::spawn(move || {
         let _done = done_tx;
@@ -164,9 +198,14 @@ fn spawn_reader(out: impl Read + Send + 'static, events: Sender<SupervisorEvent>
                     let text = String::from_utf8_lossy(&buf);
                     for line in text.trim_end_matches(['\r', '\n']).split('\r').filter(|l| !l.is_empty()) {
                         let event = match parse_line(line) {
-                            Some(event) => SupervisorEvent::Engine { event },
-                            None => SupervisorEvent::Log { line: line.to_string() },
+                            Some(event) => EventKind::Engine { event },
+                            None => EventKind::Log { line: line.to_string() },
                         };
+                        let guard = delivery.lock().unwrap();
+                        let Some(events) = guard.as_ref() else { return };
+                        if matches!(event, EventKind::Engine { event: EngineEvent::Advertised }) {
+                            advertised.get_or_init(Instant::now);
+                        }
                         if events.send(event).is_err() {
                             return;
                         }
@@ -214,8 +253,14 @@ mod tests {
         EngineCommand { program, args, path_prepend: vec![], env: vec![], restart_delay: Duration::from_millis(50) }
     }
 
-    fn collect(rx: &mpsc::Receiver<SupervisorEvent>, n: usize) -> Vec<SupervisorEvent> {
-        (0..n).map(|_| rx.recv_timeout(Duration::from_secs(10)).expect("event")).collect()
+    fn collect(rx: &mpsc::Receiver<SupervisorEvent>, n: usize) -> Vec<EventKind> {
+        (0..n).map(|_| rx.recv_timeout(Duration::from_secs(10)).expect("event").kind).collect()
+    }
+
+    #[test]
+    fn short_runs_back_off_to_one_minute() {
+        let base = Duration::from_secs(2);
+        assert_eq!([0, 1, 2, 3, 4, 5, 100].map(|n| retry_delay(base, n).as_secs()), [2, 4, 8, 16, 32, 60, 60]);
     }
 
     #[test]
@@ -226,10 +271,10 @@ mod tests {
         });
         let events = collect(&rx, 4);
         sup.stop();
-        assert!(matches!(events[0], SupervisorEvent::Started { .. }));
-        assert_eq!(events[1], SupervisorEvent::Engine { event: EngineEvent::OpenConnections { count: 1 } });
-        assert!(matches!(events[2], SupervisorEvent::Exited { .. }));
-        assert!(matches!(events[3], SupervisorEvent::Started { .. }), "restarted: {events:?}");
+        assert!(matches!(events[0], EventKind::Started { .. }));
+        assert_eq!(events[1], EventKind::Engine { event: EngineEvent::OpenConnections { count: 1 } });
+        assert!(matches!(events[2], EventKind::Exited { .. }));
+        assert!(matches!(events[3], EventKind::Started { .. }), "restarted: {events:?}");
     }
 
     /// A fake engine written in Python, so it can emit exact bytes and stay alive.
@@ -250,6 +295,47 @@ mod tests {
     }
 
     #[test]
+    fn an_inherited_stdout_cannot_advertise_after_the_next_attempt_starts() {
+        // The first attempt leaves an unterminated line in a pipe inherited by a helper.
+        // Release that pipe only after the supervisor has started the second attempt.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let script = r#"
+import subprocess, sys
+if input() == 'first':
+    hold = """
+import socket, sys
+s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 10)
+print('connected', flush=True)
+print('register_dnssd: advertised AirPlay service', end='', flush=True)
+s.recv(1)
+"""
+    subprocess.Popen([sys.executable, '-c', hold, sys.argv[1]], stdout=sys.stdout, stdin=subprocess.DEVNULL)
+    input()
+else:
+    print('replacement', flush=True)
+    sys.stdin.read()
+"#;
+        let mut cmd = python_engine(script);
+        cmd.args.push(listener.local_addr().unwrap().port().to_string());
+        cmd.restart_delay = Duration::ZERO;
+        let (tx, rx) = mpsc::channel();
+        let sup = Supervisor::start(cmd, move |e| { let _ = tx.send(e); });
+        assert!(matches!(collect(&rx, 1)[0], EventKind::Started { .. }));
+        sup.send_line("first").unwrap();
+        assert_eq!(collect(&rx, 1)[0], EventKind::Log { line: "connected".into() });
+        let (hold, _) = listener.accept().unwrap();
+        sup.send_line("exit").unwrap();
+        let restart = collect(&rx, 2);
+        assert!(matches!(restart[..], [EventKind::Exited { .. }, EventKind::Started { .. }]));
+        drop(hold);
+        sup.send_line("second").unwrap();
+        assert_eq!(collect(&rx, 1)[0], EventKind::Log { line: "replacement".into() });
+        sup.stop();
+        assert!(matches!(collect(&rx, 1)[0], EventKind::Exited { .. }));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
     fn invalid_utf8_is_logged_and_later_lines_still_parse_and_stop_is_prompt() {
         let (tx, rx) = mpsc::channel();
         let script = "import sys,time\nsys.stdout.buffer.write(b'\\xff\\xfe bad\\nOpen connections: 1\\n')\nsys.stdout.flush()\ntime.sleep(30)";
@@ -257,9 +343,9 @@ mod tests {
             let _ = tx.send(e);
         });
         let events = collect(&rx, 3);
-        assert!(matches!(events[0], SupervisorEvent::Started { .. }));
-        assert!(matches!(&events[1], SupervisorEvent::Log { line } if line.contains('\u{FFFD}')), "{events:?}");
-        assert_eq!(events[2], SupervisorEvent::Engine { event: EngineEvent::OpenConnections { count: 1 } });
+        assert!(matches!(events[0], EventKind::Started { .. }));
+        assert!(matches!(&events[1], EventKind::Log { line } if line.contains('\u{FFFD}')), "{events:?}");
+        assert_eq!(events[2], EventKind::Engine { event: EngineEvent::OpenConnections { count: 1 } });
         stop_within(sup, Duration::from_secs(2));
     }
 
@@ -276,10 +362,10 @@ mod tests {
         assert_eq!(
             events[1..],
             [
-                SupervisorEvent::Log { line: "audio progress (min:sec):   0:01".into() },
-                SupervisorEvent::Log { line: "audio progress (min:sec):   0:02".into() },
-                SupervisorEvent::Engine { event: EngineEvent::Volume { percent: 40 } },
-                SupervisorEvent::Engine { event: EngineEvent::OpenConnections { count: 1 } },
+                EventKind::Log { line: "audio progress (min:sec):   0:01".into() },
+                EventKind::Log { line: "audio progress (min:sec):   0:02".into() },
+                EventKind::Engine { event: EngineEvent::Volume { percent: 40 } },
+                EventKind::Engine { event: EngineEvent::OpenConnections { count: 1 } },
             ]
         );
     }
@@ -318,9 +404,9 @@ for line in sys.stdin:
         let sup = Supervisor::start(python_engine(echo), move |e| {
             let _ = tx.send(e);
         });
-        assert!(matches!(collect(&rx, 1)[0], SupervisorEvent::Started { .. }));
+        assert!(matches!(collect(&rx, 1)[0], EventKind::Started { .. }));
         sup.send_line("disconnect").unwrap();
-        assert_eq!(collect(&rx, 1)[0], SupervisorEvent::Log { line: "got disconnect".into() });
+        assert_eq!(collect(&rx, 1)[0], EventKind::Log { line: "got disconnect".into() });
         stop_within(sup, Duration::from_secs(2));
     }
 
@@ -357,6 +443,6 @@ for line in sys.stdin:
         });
         let events = collect(&rx, 1);
         sup.stop();
-        assert!(matches!(events[0], SupervisorEvent::SpawnFailed { .. }));
+        assert!(matches!(events[0], EventKind::SpawnFailed { .. }));
     }
 }

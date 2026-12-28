@@ -23,23 +23,29 @@ pub struct Sample {
 /// A wall-clock gap longer than this between ticks means the PC was asleep.
 pub const SLEEP_GAP: Duration = Duration::from_secs(20);
 
-pub fn decide(previous_ip: Option<IpAddr>, now: Sample) -> Option<Restart> {
+/// Remember offline samples too, so reconnecting at the same address is a change.
+pub fn decide(ip: &mut Option<IpAddr>, now: Sample) -> Option<Restart> {
+    let from = std::mem::replace(ip, now.primary_ip);
+    now.primary_ip?;
     if now.wall_gap >= SLEEP_GAP {
-        return Some(Restart::Resumed);
-    }
-    match (previous_ip, now.primary_ip) {
-        (_, None) => None, // offline: nothing to announce on yet
-        (from, to) if from != to => Some(Restart::NetworkChanged { from, to }),
-        _ => None,
+        Some(Restart::Resumed)
+    } else if from != now.primary_ip {
+        Some(Restart::NetworkChanged { from, to: now.primary_ip })
+    } else {
+        None
     }
 }
 
-/// The local address the OS would use to reach the internet (no packets are sent).
-pub fn primary_ip() -> Option<IpAddr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:9").ok()?; // TEST-NET-1; UDP connect only picks a route
+/// UDP connect picks a route without sending packets.
+fn route(bind: &str, destination: &str) -> Option<IpAddr> {
+    let socket = UdpSocket::bind(bind).ok()?;
+    socket.connect(destination).ok()?;
     let ip = socket.local_addr().ok()?.ip();
     (!ip.is_unspecified()).then_some(ip)
+}
+
+pub fn primary_ip() -> Option<IpAddr> {
+    route("0.0.0.0:0", "192.0.2.1:9").or_else(|| route("[::]:0", "[2001:db8::1]:9"))
 }
 
 #[cfg(test)]
@@ -53,35 +59,46 @@ mod tests {
 
     #[test]
     fn nothing_happens_on_a_normal_tick() {
-        assert_eq!(decide(HOME, Sample { wall_gap: TICK, primary_ip: HOME }), None);
+        let mut ip = HOME;
+        assert_eq!(decide(&mut ip, Sample { wall_gap: TICK, primary_ip: HOME }), None);
     }
 
     #[test]
     fn a_long_wall_clock_gap_means_the_pc_slept() {
-        assert_eq!(decide(HOME, Sample { wall_gap: Duration::from_secs(600), primary_ip: HOME }), Some(Restart::Resumed));
+        let mut ip = HOME;
+        assert_eq!(decide(&mut ip, Sample { wall_gap: Duration::from_secs(600), primary_ip: HOME }), Some(Restart::Resumed));
     }
 
     #[test]
     fn a_new_primary_address_means_a_new_network() {
+        let mut ip = HOME;
         assert_eq!(
-            decide(HOME, Sample { wall_gap: TICK, primary_ip: CAFE }),
+            decide(&mut ip, Sample { wall_gap: TICK, primary_ip: CAFE }),
             Some(Restart::NetworkChanged { from: HOME, to: CAFE })
         );
     }
 
     #[test]
-    fn coming_back_online_restarts_but_going_offline_waits() {
-        // Offline: nothing useful to announce on, so wait for a network rather than restart into nothing.
-        assert_eq!(decide(HOME, Sample { wall_gap: TICK, primary_ip: None }), None);
-        assert_eq!(
-            decide(None, Sample { wall_gap: TICK, primary_ip: CAFE }),
-            Some(Restart::NetworkChanged { from: None, to: CAFE })
-        );
+    fn reconnecting_with_the_same_ip_restarts_once() {
+        let mut ip = HOME;
+        assert_eq!(decide(&mut ip, Sample { wall_gap: TICK, primary_ip: None }), None);
+        assert_eq!(decide(&mut ip, Sample { wall_gap: SLEEP_GAP, primary_ip: None }), None);
+        assert_eq!(decide(&mut ip, Sample { wall_gap: TICK, primary_ip: HOME }),
+            Some(Restart::NetworkChanged { from: None, to: HOME }));
+        assert_eq!(decide(&mut ip, Sample { wall_gap: TICK, primary_ip: HOME }), None);
+    }
+
+    #[test]
+    fn the_ipv6_probe_uses_an_ipv6_source() {
+        if UdpSocket::bind("[::1]:0").is_ok() {
+            assert_eq!(route("[::]:0", "[::1]:9"), Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)));
+        }
     }
 
     #[test]
     fn waking_on_a_different_network_is_reported_as_a_resume() {
-        assert_eq!(decide(HOME, Sample { wall_gap: Duration::from_secs(3600), primary_ip: CAFE }), Some(Restart::Resumed));
+        let mut ip = HOME;
+        assert_eq!(decide(&mut ip, Sample { wall_gap: Duration::from_secs(3600), primary_ip: CAFE }), Some(Restart::Resumed));
     }
 
     #[test]

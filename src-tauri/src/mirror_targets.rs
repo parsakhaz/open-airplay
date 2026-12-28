@@ -7,20 +7,25 @@ use crate::mirror::{FollowUp, MirrorPhase, MirrorSession, MirrorStatus, SenderSt
 pub struct MirrorTargets {
     /// In the order the user added them, so the list doesn't jump around.
     sessions: Vec<(String, MirrorSession)>,
+    epoch: u64,
 }
 
 impl MirrorTargets {
     /// Adds a TV to the mirror (or retries one that failed or ended). Refused while that TV is live.
     pub fn begin(&mut self, target: &str, name: &str) -> Result<(), String> {
+        self.epoch += 1;
+        let epoch = self.epoch;
         if let Some(session) = self.get_mut(target) {
-            if session.is_active() {
+            if session.is_active() && !session.stopping {
                 let name = session.status().device.clone().unwrap_or_else(|| name.to_string());
                 return Err(format!("Already mirroring to {name}."));
             }
+            session.epoch = epoch;
             session.begin(target, name);
             return Ok(());
         }
         let mut session = MirrorSession::default();
+        session.epoch = epoch;
         session.begin(target, name);
         self.sessions.push((target.to_string(), session));
         Ok(())
@@ -48,9 +53,21 @@ impl MirrorTargets {
         reconnect
     }
 
+    /// Freeze the covered sessions before disconnect is sent. A new start gets its own epoch.
+    pub fn begin_stop(&mut self, target: Option<&str>) -> bool {
+        let mut live = false;
+        for (t, session) in &mut self.sessions {
+            if target.is_none_or(|want| want == t) && session.is_active() {
+                session.stopping = true;
+                live = true;
+            }
+        }
+        live
+    }
+
     /// The TV a code goes to: `target` if it is asking, or without one, the only TV asking.
     pub fn asking_for_code(&self, target: Option<&str>) -> Option<String> {
-        let mut asking = self.sessions.iter().filter(|(t, s)| s.status().phase == MirrorPhase::Code && target.is_none_or(|want| want == t));
+        let mut asking = self.sessions.iter().filter(|(t, s)| !s.stopping && s.status().phase == MirrorPhase::Code && target.is_none_or(|want| want == t));
         let (first, _) = asking.next()?;
         asking.next().is_none().then(|| first.clone())
     }
@@ -64,14 +81,13 @@ impl MirrorTargets {
         self.sessions.iter().any(|(_, s)| s.is_active())
     }
 
-    /// The user removed this TV (and the sender confirmed, if it was live).
-    pub fn remove(&mut self, target: &str) {
-        self.sessions.retain(|(t, _)| t != target);
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
-    /// Stop all.
-    pub fn remove_all(&mut self) {
-        self.sessions.clear();
+    /// A disconnect only covers sessions started before the request went out.
+    pub fn remove_through(&mut self, target: Option<&str>, epoch: u64) {
+        self.sessions.retain(|(t, s)| s.epoch > epoch || target.is_some_and(|want| want != t));
     }
 
     /// The sender process ended without being asked to.
@@ -159,10 +175,20 @@ mod tests {
     #[test]
     fn removing_one_tv_leaves_the_other_and_stop_all_clears_the_list() {
         let mut t = two_live();
-        t.remove(A);
+        t.remove_through(Some(A), t.epoch());
         assert_eq!(phases(&t), vec![(B.into(), MirrorPhase::Mirroring)]);
-        t.remove_all();
+        t.remove_through(None, t.epoch());
         assert!(t.statuses().is_empty());
+    }
+
+    #[test]
+    fn a_retry_at_the_same_address_survives_an_earlier_stop_all() {
+        let mut t = two_live();
+        let stop = t.epoch();
+        t.on_state(&line(&[(B, "streaming")], &[]), 8);
+        t.begin(A, "Living Room").unwrap();
+        t.remove_through(None, stop);
+        assert_eq!(phases(&t), vec![(A.into(), MirrorPhase::Connecting)]);
     }
 
     #[test]

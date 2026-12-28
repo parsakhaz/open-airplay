@@ -1,5 +1,7 @@
 //! User preferences, saved as JSON in the app's config folder.
 
+use std::fs;
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -25,16 +27,30 @@ pub struct AppPrefs {
 }
 
 impl AppPrefs {
-    /// Reads saved prefs. A missing or unreadable file gives the defaults; `default_name` fills an empty name.
-    pub fn load(path: &Path, default_name: &str) -> Self {
-        let mut prefs: AppPrefs = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+    /// Preserve a damaged file before using defaults. An I/O failure leaves the file untouched.
+    pub fn load(path: &Path, default_name: &str) -> io::Result<Self> {
+        let mut prefs: AppPrefs = match fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(prefs) => prefs,
+                Err(e) => {
+                    let mut backup = path.with_extension("json.corrupt");
+                    let mut n = 1;
+                    while backup.try_exists()? {
+                        backup = path.with_extension(format!("json.corrupt.{n}"));
+                        n += 1;
+                    }
+                    fs::rename(path, &backup)?;
+                    eprintln!("open-airplay: saved unreadable settings at {}: {e}", backup.display());
+                    Self::default()
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e),
+        };
         if prefs.receiver.name.trim().is_empty() {
             prefs.receiver.name = default_name.to_string();
         }
-        prefs
+        Ok(prefs)
     }
 
     /// Turns start at login on once: for new installs, and older ones whose "off" was the old default
@@ -76,7 +92,7 @@ mod tests {
 
     #[test]
     fn missing_file_gives_defaults_named_after_the_pc() {
-        let mut prefs = AppPrefs::load(&temp_path("missing"), "PARSA-DEVBOX");
+        let mut prefs = AppPrefs::load(&temp_path("missing"), "PARSA-DEVBOX").unwrap();
         assert_eq!(prefs.receiver, ReceiverSettings { name: "PARSA-DEVBOX".into(), ..Default::default() });
         assert!(prefs.offer_start_at_login(), "a new install is offered start at login");
         assert!(prefs.start_at_login, "start at login is on by default");
@@ -103,15 +119,30 @@ mod tests {
             added_devices: Vec::new(),
         };
         prefs.save(&path).unwrap();
-        assert_eq!(AppPrefs::load(&path, "IGNORED"), prefs);
+        assert_eq!(AppPrefs::load(&path, "IGNORED").unwrap(), prefs);
     }
 
     #[test]
-    fn a_corrupt_file_falls_back_to_defaults() {
+    fn a_corrupt_file_survives_a_save_and_a_second_recovery() {
         let path = temp_path("corrupt");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{ not json").unwrap();
-        assert_eq!(AppPrefs::load(&path, "PC").receiver.name, "PC");
+        let prefs = AppPrefs::load(&path, "PC").unwrap();
+        assert_eq!(prefs.receiver.name, "PC");
+        prefs.save(&path).unwrap();
+        assert_eq!(fs::read(path.with_extension("json.corrupt")).unwrap(), b"{ not json");
+        fs::write(&path, [0xff]).unwrap();
+        AppPrefs::load(&path, "PC").unwrap();
+        assert_eq!(fs::read(path.with_extension("json.corrupt")).unwrap(), b"{ not json");
+        assert_eq!(fs::read(path.with_extension("json.corrupt.1")).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn an_unreadable_path_is_not_a_new_install() {
+        let path = temp_path("unreadable");
+        fs::create_dir_all(&path).unwrap();
+        assert!(AppPrefs::load(&path, "PC").is_err());
+        assert!(path.is_dir());
     }
 
     #[test]
@@ -119,7 +150,7 @@ mod tests {
         let path = temp_path("partial");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, r#"{"receiver": {"name": "Den", "pin_mode": true}}"#).unwrap();
-        let prefs = AppPrefs::load(&path, "PC");
+        let prefs = AppPrefs::load(&path, "PC").unwrap();
         assert_eq!(prefs.receiver, ReceiverSettings { name: "Den".into(), pin_mode: true, ..Default::default() });
     }
 
@@ -128,12 +159,12 @@ mod tests {
         let path = temp_path("upgrade");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, r#"{"receiver": {"name": "Den"}, "start_at_login": false}"#).unwrap();
-        let mut prefs = AppPrefs::load(&path, "PC");
+        let mut prefs = AppPrefs::load(&path, "PC").unwrap();
         assert!(prefs.offer_start_at_login());
         assert!(prefs.start_at_login);
         prefs.start_at_login = false;
         prefs.save(&path).unwrap();
-        let mut next = AppPrefs::load(&path, "PC");
+        let mut next = AppPrefs::load(&path, "PC").unwrap();
         assert!(!next.offer_start_at_login(), "offered only once");
         assert!(!next.start_at_login, "turning it off survives the next launch");
     }
@@ -141,9 +172,9 @@ mod tests {
     #[test]
     fn receiving_is_remembered_and_on_when_never_chosen() {
         let path = temp_path("receiving");
-        assert!(AppPrefs::load(&path, "PC").receiving_on());
-        AppPrefs { receiving: Some(false), ..AppPrefs::load(&path, "PC") }.save(&path).unwrap();
-        assert!(!AppPrefs::load(&path, "PC").receiving_on());
+        assert!(AppPrefs::load(&path, "PC").unwrap().receiving_on());
+        AppPrefs { receiving: Some(false), ..AppPrefs::load(&path, "PC").unwrap() }.save(&path).unwrap();
+        assert!(!AppPrefs::load(&path, "PC").unwrap().receiving_on());
     }
 
     #[test]
@@ -151,7 +182,7 @@ mod tests {
         let path = temp_path("full-view");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, r#"{"receiver": {"name": "Den"}, "open_full_view_on_mirror": true, "start_at_login": true}"#).unwrap();
-        let prefs = AppPrefs::load(&path, "PC");
+        let prefs = AppPrefs::load(&path, "PC").unwrap();
         assert_eq!(prefs.receiver.name, "Den");
         assert!(prefs.start_at_login);
     }
@@ -163,9 +194,9 @@ mod tests {
             AddedDevice { host: "192.168.1.20".into(), port: Some(7100), name: Some("Den".into()), cast_id: Some("AA:BB".into()) },
             AddedDevice { host: "office.local".into(), ..AddedDevice::default() },
         ];
-        AppPrefs { added_devices: added.clone(), ..AppPrefs::load(&path, "PC") }.save(&path).unwrap();
-        assert_eq!(AppPrefs::load(&path, "PC").added_devices, added);
-        assert!(AppPrefs::load(&temp_path("added-none"), "PC").added_devices.is_empty());
+        AppPrefs { added_devices: added.clone(), ..AppPrefs::load(&path, "PC").unwrap() }.save(&path).unwrap();
+        assert_eq!(AppPrefs::load(&path, "PC").unwrap().added_devices, added);
+        assert!(AppPrefs::load(&temp_path("added-none"), "PC").unwrap().added_devices.is_empty());
     }
 
     #[test]
@@ -174,6 +205,6 @@ mod tests {
         AppPrefs { receiver: ReceiverSettings { name: "  ".into(), ..Default::default() }, ..AppPrefs::default() }
             .save(&path)
             .unwrap();
-        assert_eq!(AppPrefs::load(&path, "PC").receiver.name, "PC");
+        assert_eq!(AppPrefs::load(&path, "PC").unwrap().receiver.name, "PC");
     }
 }

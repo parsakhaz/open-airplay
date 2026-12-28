@@ -4,8 +4,8 @@
 //! The engine reports its id and the session's Active-Remote token (engine patch 0005, `-dacp`);
 //! the phone advertises the service over mDNS as `iTunes_Ctrl_<id>._dacp._tcp.local.`.
 
-use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, SocketAddrV6, TcpStream};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -46,6 +46,16 @@ pub fn control(remote: &Remote, command: Command) -> Result<(), String> {
     send(addr, remote, command, SEND_TIMEOUT)
 }
 
+fn endpoint(ip: &mdns_sd::ScopedIp, port: u16) -> Option<SocketAddr> {
+    if let mdns_sd::ScopedIp::V6(v6) = ip {
+        if v6.addr().is_unicast_link_local() {
+            let scope = v6.scope_id().index;
+            return (scope != 0).then(|| SocketAddr::V6(SocketAddrV6::new(*v6.addr(), port, 0, scope)));
+        }
+    }
+    Some(SocketAddr::new(ip.to_ip_addr(), port))
+}
+
 /// Finds the phone's remote-control service on the network.
 pub fn find(dacp_id: &str, timeout: Duration) -> Result<SocketAddr, String> {
     use mdns_sd::{ServiceDaemon, ServiceEvent};
@@ -61,10 +71,10 @@ pub fn find(dacp_id: &str, timeout: Duration) -> Result<SocketAddr, String> {
             let left = deadline.checked_duration_since(Instant::now())?;
             match events.recv_timeout(left).ok()? {
                 ServiceEvent::ServiceResolved(s) if s.fullname.eq_ignore_ascii_case(&fullname) => {
-                    // Prefer IPv4: a link-local IPv6 address needs its scope to connect.
-                    let mut ips: Vec<IpAddr> = s.addresses.iter().map(|a| a.to_ip_addr()).collect();
-                    ips.sort_by_key(|ip| !ip.is_ipv4());
-                    return ips.first().map(|ip| SocketAddr::new(*ip, s.port));
+                    let endpoints = s.addresses.iter().filter_map(|ip| endpoint(ip, s.port));
+                    if let Some(addr) = endpoints.min_by_key(|addr| !addr.is_ipv4()) {
+                        return Some(addr);
+                    }
                 }
                 _ => {}
             }
@@ -91,13 +101,15 @@ pub fn send(addr: SocketAddr, remote: &Remote, command: Command, timeout: Durati
     };
     let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| failed(&e))?;
     stream.set_read_timeout(Some(timeout)).map_err(|e| failed(&e))?;
+    stream.set_write_timeout(Some(timeout)).map_err(|e| failed(&e))?;
     stream.write_all(request(command, remote, addr).as_bytes()).map_err(|e| failed(&e))?;
     // Only the status line matters: "HTTP/1.1 204 No Content".
-    let mut head = [0u8; 64];
-    let n = stream.read(&mut head).map_err(|e| failed(&e))?;
-    let status = String::from_utf8_lossy(&head[..n]);
-    let code = status.split_whitespace().nth(1).unwrap_or("");
-    if code.starts_with('2') {
+    let mut status = String::new();
+    BufReader::new(stream).take(4096).read_line(&mut status).map_err(|e| failed(&e))?;
+    let mut parts = status.split_whitespace();
+    let http = parts.next().is_some_and(|s| s.starts_with("HTTP/"));
+    let code = parts.next().and_then(|s| s.parse::<u16>().ok());
+    if status.ends_with("\r\n") && http && matches!(code, Some(200..=299)) {
         Ok(())
     } else {
         eprintln!("open-airplay: dacp {command:?}: the phone answered {:?}", status.lines().next().unwrap_or(""));
@@ -116,7 +128,8 @@ mod tests {
     }
 
     /// A fake phone remote: answers one request with `reply` and hands back what it received.
-    fn fake_phone(reply: &'static str) -> (SocketAddr, mpsc::Receiver<String>) {
+    fn fake_phone(reply: impl Into<String>) -> (SocketAddr, mpsc::Receiver<String>) {
+        let reply = reply.into();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -125,7 +138,14 @@ mod tests {
             let mut buf = [0u8; 1024];
             let n = conn.read(&mut buf).unwrap();
             let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-            let _ = conn.write_all(reply.as_bytes());
+            for (i, part) in reply.split('|').enumerate() {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if conn.write_all(part.as_bytes()).is_err() {
+                    break;
+                }
+            }
         });
         (addr, rx)
     }
@@ -139,6 +159,23 @@ mod tests {
             assert!(request.starts_with(&format!("GET /ctrl-int/1/{path} HTTP/1.1\r\n")), "{request}");
             assert!(request.contains("\r\nActive-Remote: 1986535575\r\n"), "{request}");
         }
+    }
+
+    #[test]
+    fn playback_waits_for_a_complete_bounded_status_line() {
+        let (addr, _) = fake_phone("HTTP/1.|1 204 No Content\r|\n");
+        assert_eq!(send(addr, &remote(), Command::Next, SEND_TIMEOUT), Ok(()));
+        for reply in ["HTTP/1.1 2".into(), "HTTP/1.1 200 OK\n".into(), format!("HTTP/1.1 204 {}\r\n", "x".repeat(4100))] {
+            let (addr, _) = fake_phone(reply);
+            assert!(send(addr, &remote(), Command::Next, SEND_TIMEOUT).is_err());
+        }
+    }
+
+    #[test]
+    fn link_local_ipv6_needs_an_interface() {
+        let scoped = |ip: &str| mdns_sd::ScopedIp::from(ip.parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(endpoint(&scoped("fe80::1"), 3689), None);
+        assert_eq!(endpoint(&scoped("2001:db8::1"), 3689), Some("[2001:db8::1]:3689".parse().unwrap()));
     }
 
     #[test]
