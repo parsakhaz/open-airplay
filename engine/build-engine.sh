@@ -54,6 +54,11 @@ gcc -Wall -I "$SRC/renderers" "$HERE/tests/test_control.c" -o "$SRC/build/test_c
 gcc -Wall -I "$SRC/renderers" "$HERE/tests/test_audio.c" -o "$SRC/build/test_audio.exe"
 "$SRC/build/test_audio.exe"
 
+# Receive audio over loopback without kernel timestamps (FDH2/UxPlay#605).
+gcc -Wall -I "$SRC/lib" "$HERE/tests/test_audio_recv.c" "$SRC/build/lib/libairplay.a" \
+  -lws2_32 -liphlpapi -o "$SRC/build/test_audio_recv.exe"
+"$SRC/build/test_audio_recv.exe"
+
 # Regression test: a maximized mirror window reappears for the next stream, shows without taking
 # focus, and its close button runs the close handler (runs on a private desktop).
 gcc -Wall -I "$SRC/renderers" "$HERE/tests/test_window_reshow.c" "$SRC/renderers/oap_window.c"   $(pkg-config --cflags --libs gstreamer-1.0 gstreamer-video-1.0) -luser32 -lgdi32 -o "$SRC/build/test_window_reshow.exe"
@@ -73,3 +78,11 @@ echo "engine built: $OUT/uxplay.exe (UxPlay $UXPLAY_PIN)"
 
 # Self-contained runtime for the installer (engine/runtime, bundled by tauri.windows.conf.json).
 "$HERE/stage-runtime.sh"
+
+# Verify default and user-selected outputs using only the packaged GStreamer plugins.
+export GST_PLUGIN_SYSTEM_PATH_1_0="$(cygpath -w "$HERE/runtime/lib/gstreamer-1.0")"
+export GST_PLUGIN_PATH_1_0=""
+export GST_REGISTRY_1_0="$(cygpath -w "$SRC/build/runtime-registry.bin")"
+for element in autoaudiosink wasapi2sink wasapisink; do
+  gst-inspect-1.0 "$element" >/dev/null
+done
