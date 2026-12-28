@@ -32,7 +32,7 @@ use engine::{BlockedDevice, EngineEvent, ReceiverSettings};
 use prefs::AppPrefs;
 use sender::SenderSidecar;
 use status::{apply_event, device_name, end_session, session_live, Phase, ReceiverStatus, StatusHub};
-use supervisor::{EngineCommand, Supervisor, SupervisorEvent};
+use supervisor::{EngineCommand, EventKind, Supervisor};
 
 /// The processes the app owns. `shutdown` stops and reaps all of them; it runs on every exit path.
 #[derive(Default)]
@@ -53,6 +53,10 @@ impl Sidecars {
         if let Some(old) = old {
             old.stop();
         }
+    }
+
+    fn is_current_run(&self, run_id: u64) -> bool {
+        self.supervisor.lock().unwrap().as_ref().is_some_and(|sup| sup.run_id == run_id)
     }
 
     /// The running engine's process id, if any.
@@ -108,9 +112,13 @@ impl Lifecycle {
         self.generation.load(Ordering::SeqCst)
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Starts a start or stop: holds the lock and makes every earlier ticket stale.
     fn begin(&self) -> std::sync::MutexGuard<'_, ()> {
-        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock();
         self.generation.fetch_add(1, Ordering::SeqCst);
         guard
     }
@@ -118,7 +126,7 @@ impl Lifecycle {
     /// Runs `restart` only if nothing started or stopped the receiver since `ticket` was taken.
     /// It runs under the lock, so a stop can't slip in between the check and the restart.
     fn restart_if_current<T>(&self, ticket: u64, restart: impl FnOnce() -> T) -> Option<T> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock();
         (self.generation.load(Ordering::SeqCst) == ticket).then(|| {
             self.generation.fetch_add(1, Ordering::SeqCst);
             restart()
@@ -324,8 +332,7 @@ fn set_tray_menu(app: &AppHandle, tray: &tauri::tray::TrayIcon) {
     }
 }
 
-/// Mirroring or casting started or ended: offer Stop sending while either sends. Callers hold the
-/// mirror's or the cast sidecar's lock, so the menu is rebuilt on its own thread.
+/// Offer Stop sending while either sidecar sends. Rebuild the menu off the caller's thread.
 fn set_tray_sending(app: &AppHandle, flag: &AtomicBool, sending: bool) {
     if flag.swap(sending, Ordering::SeqCst) == sending {
         return;
@@ -404,17 +411,24 @@ fn start_receiver_locked(app: &AppHandle, settings: ReceiverSettings, reason: Op
     // Every line goes to the log; only real status changes reach the UI.
     let sup = Supervisor::start(cmd, move |event| {
         if let Some(log) = log.as_ref() {
-            log.write_line(&match &event {
-                SupervisorEvent::Log { line } => line.clone(),
-                other => serde_json::to_string(other).unwrap_or_default(),
+            log.write_line(&match &event.kind {
+                EventKind::Log { line } => line.clone(),
+                _ => serde_json::to_string(&event).unwrap_or_default(),
             });
         }
-        if matches!(event, SupervisorEvent::Log { .. }) {
+        if matches!(event.kind, EventKind::Log { .. }) {
             return;
         }
-        let snapshot = update_status(&handle, |st| apply_event(st, &event));
+        // Start installs its supervisor under this lock. Delivery waits for that install,
+        // then checks ownership and applies the event in the same critical section.
+        let state = handle.state::<AppState>();
+        let _guard = state.lifecycle.lock();
+        if !state.sidecars.is_current_run(event.run_id) {
+            return;
+        }
+        let snapshot = update_status(&handle, |st| apply_event(st, &event.kind));
         after_event(&handle, &snapshot);
-        if matches!(event, SupervisorEvent::Engine { event: EngineEvent::Advertised }) {
+        if matches!(event.kind, EventKind::Engine { event: EngineEvent::Advertised }) {
             run_doctor(&handle);
         }
     });
@@ -456,34 +470,36 @@ fn stop_receiver_inner(app: &AppHandle) -> ReceiverStatus {
     })
 }
 
-/// Follow-ups to a status change that need the receiver restarted or stopped (off this thread:
-/// replacing the supervisor joins its worker).
+/// Called under the lifecycle lock, including when a settings save races the end of a session.
 fn after_event(app: &AppHandle, snapshot: &ReceiverStatus) {
-    let app = app.clone();
-    if snapshot.phase == Phase::Error && app.state::<AppState>().sidecars.engine_pid().is_none() {
-        // Too many failed restarts: stop trying until the user turns receiving back on.
-        std::thread::spawn(move || {
-            let state = app.state::<AppState>();
-            if state.status.snapshot().phase == Phase::Error {
-                state.sidecars.replace_supervisor(None);
-            }
-        });
-    } else if snapshot.settings_pending && snapshot.wanted && !session_live(snapshot) {
-        // The session ended: apply the settings saved during it. Taking the flag here schedules one
-        // restart, which stands down if receiving is turned off (or restarted) before it runs.
-        update_status(&app, |st| st.settings_pending = false);
-        let ticket = app.state::<AppState>().lifecycle.ticket();
-        std::thread::spawn(move || {
-            let state = app.state::<AppState>();
-            let settings = state.prefs.lock().unwrap().receiver.clone();
-            let started = state.lifecycle.restart_if_current(ticket, || {
-                state.status.snapshot().wanted.then(|| start_receiver_locked(&app, settings, None))
-            });
-            if let Some(Some(Err(e))) = started {
-                update_status(&app, |st| st.last_error = Some(e));
-            }
-        });
+    if snapshot.phase != Phase::Error && !ready_for_settings(snapshot) {
+        return;
     }
+    let app = app.clone();
+    let ticket = app.state::<AppState>().lifecycle.ticket();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        state.lifecycle.restart_if_current(ticket, || {
+            let current = state.status.snapshot();
+            if current.phase == Phase::Error {
+                if state.sidecars.engine_pid().is_none() {
+                    state.sidecars.replace_supervisor(None);
+                }
+            } else if ready_for_settings(&current) {
+                let settings = state.prefs.lock().unwrap().receiver.clone();
+                if let Err(e) = start_receiver_locked(&app, settings, None) {
+                    update_status(&app, |st| {
+                        st.settings_pending = false;
+                        st.last_error = Some(e);
+                    });
+                }
+            }
+        });
+    });
+}
+
+fn ready_for_settings(st: &ReceiverStatus) -> bool {
+    st.wanted && st.settings_pending && !session_live(st)
 }
 
 /// Ends only the current incoming session: the engine drops the phone and keeps advertising,
@@ -560,17 +576,24 @@ fn save_settings_inner(app: &AppHandle, mut settings: ReceiverSettings) -> Resul
     if settings.name.is_empty() {
         return Err("Enter a name. iPhones show it in Screen Mirroring.".into());
     }
-    app.state::<AppState>().update_prefs(|p| p.receiver = settings.clone());
     apply_settings(app, settings)
 }
 
 /// Puts saved settings into effect: now, after the live session, or next time receiving is turned on.
 fn apply_settings(app: &AppHandle, settings: ReceiverSettings) -> Result<ReceiverStatus, String> {
     let state = app.state::<AppState>();
-    match settings_change(&state.status.snapshot()) {
-        SettingsChange::RestartNow => start_receiver_inner(app, settings, None),
-        change => Ok(update_status(app, |st| record_saved(st, change, settings))),
+    let _guard = state.lifecycle.lock();
+    let change = settings_change(&state.status.snapshot());
+    if change == SettingsChange::RestartNow {
+        state.lifecycle.generation.fetch_add(1, Ordering::SeqCst);
+        return start_receiver_locked(app, settings, None);
     }
+    state.update_prefs(|p| p.receiver = settings.clone());
+    let saved = update_status(app, |st| record_saved(st, change, settings));
+    if ready_for_settings(&saved) {
+        after_event(app, &saved);
+    }
+    Ok(saved)
 }
 
 /// Shows saved settings that wait (for the session to end, or for receiving to be turned on) as the
@@ -1189,10 +1212,7 @@ fn spawn_network_watcher(app: AppHandle) {
                 primary_ip: netwatch::primary_ip(),
             };
             last = now;
-            let decision = netwatch::decide(ip, sample);
-            if sample.primary_ip.is_some() {
-                ip = sample.primary_ip;
-            }
+            let decision = netwatch::decide(&mut ip, sample);
             let Some(reason) = decision else { continue };
             // The panel refreshes its device list (devices on the old network are gone).
             let _ = app.emit("network-changed", ());
@@ -1374,12 +1394,20 @@ pub fn run() {
             // Load saved prefs before anything reads them.
             {
                 let state = app.state::<AppState>();
-                let path = app.path().app_config_dir().ok().map(|d| d.join("settings.json"));
-                let prefs = path.as_deref().map(|p| AppPrefs::load(p, &default_name())).unwrap_or_else(|| {
-                    let mut p = AppPrefs::default();
-                    p.receiver.name = default_name();
-                    p
-                });
+                let mut path = app.path().app_config_dir().ok().map(|d| d.join("settings.json"));
+                let prefs = match path.as_deref().map(|p| AppPrefs::load(p, &default_name())) {
+                    Some(Ok(prefs)) => prefs,
+                    result => {
+                        let mut prefs = AppPrefs::default();
+                        prefs.receiver.name = default_name();
+                        if let Some(Err(e)) = result {
+                            eprintln!("open-airplay: could not read settings, using temporary preferences: {e}");
+                            path = None;
+                            prefs.start_at_login_offered = true;
+                        }
+                        prefs
+                    }
+                };
                 *state.prefs.lock().unwrap() = prefs;
                 *state.prefs_path.lock().unwrap() = path;
                 // Pairings an earlier version kept in <app config dir>/cast-credentials.json move to
@@ -1578,6 +1606,38 @@ mod tests {
     }
 
     #[test]
+    fn a_session_ending_during_a_save_leaves_settings_ready_to_apply() {
+        let mut st = ReceiverStatus { wanted: true, running: true, pin: Some("1234".into()), ..Default::default() };
+        let change = settings_change(&st);
+        end_session(&mut st);
+        record_saved(&mut st, change, ReceiverSettings::default());
+        assert!(ready_for_settings(&st));
+        st.wanted = false;
+        assert!(!ready_for_settings(&st));
+    }
+
+    #[test]
+    fn a_replacement_ignores_the_old_supervisors_queued_exit() {
+        let sidecars = Sidecars::default();
+        let cmd = EngineCommand {
+            program: if cfg!(windows) { "python".into() } else { "python3".into() },
+            args: vec!["-c".into(), "import time; time.sleep(30)".into()],
+            path_prepend: vec![], env: vec![], restart_delay: Duration::from_secs(60),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        sidecars.replace_supervisor(Some(Supervisor::start(cmd.clone(), move |e| tx.send(e).unwrap())));
+        let started = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(sidecars.is_current_run(started.run_id));
+        let next = Supervisor::start(cmd, |_| {});
+        assert!(next.run_id > started.run_id);
+        sidecars.replace_supervisor(Some(next));
+        let exit = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(exit.kind, EventKind::Exited { .. }));
+        assert!(!sidecars.is_current_run(exit.run_id));
+        sidecars.shutdown();
+    }
+
+    #[test]
     fn a_restart_scheduled_before_off_stands_down() {
         let lifecycle = Lifecycle::default();
         let ticket = lifecycle.ticket();
@@ -1680,7 +1740,7 @@ mod tests {
         let sup = Supervisor::start(cmd, move |e| {
             let _ = tx.send(e);
         });
-        let SupervisorEvent::Started { pid } = rx.recv_timeout(Duration::from_secs(10)).unwrap() else {
+        let EventKind::Started { pid } = rx.recv_timeout(Duration::from_secs(10)).unwrap().kind else {
             panic!("expected Started");
         };
         let sidecars = Sidecars::default();
