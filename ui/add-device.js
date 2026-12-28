@@ -31,14 +31,16 @@ const AddDevice = (() => {
 
   // Checks the address (Rust: format, then that something answers), asks the cast sidecar who is
   // there, and saves. Resolves to the saved list; rejects with the plain sentence to show.
-  async function add(form, { invoke, scanHosts }) {
+  async function add(form, { invoke, scanHosts }, current = () => true) {
     const addr = await invoke("added_device_check", { input: form.input, port: String(form.port ?? "").trim() || null });
+    if (!current()) return;
     let found = null;
     try {
       // The device at that address; a hostname resolves elsewhere, so then only a lone answer counts.
       const devices = await scanHosts(addr.host);
       found = devices.find((d) => d.address === addr.host) || (devices.length === 1 ? devices[0] : null);
     } catch { /* not a cast device, or no sidecar: it can still be mirrored to */ }
+    if (!current()) return;
     const name = String(form.name ?? "").trim() || (found && found.name) || null;
     return invoke("added_device_save", { device: { host: addr.host, port: addr.port, name, cast_id: (found && found.identifier) || null } });
   }
@@ -110,7 +112,18 @@ const AddDevice = (() => {
       error.textContent = text || "";
       error.hidden = !text;
     };
+    let revision = 0;
+    const busy = (on) => {
+      submit.disabled = on;
+      submit.classList.toggle("is-busy", on);
+    };
+    const invalidate = () => {
+      revision++;
+      busy(false);
+    };
+    form.addEventListener("input", invalidate);
     const reset = () => {
+      invalidate();
       form.reset();
       showError("");
       setAdvanced(false);
@@ -126,20 +139,22 @@ const AddDevice = (() => {
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (submit.disabled) return;
-      submit.disabled = true;
-      submit.classList.add("is-busy");
+      const operation = ++revision;
+      const current = () => operation === revision;
+      busy(true);
       showError("");
       try {
-        await add({ input: field("input").value, name: field("name").value, port: field("port").value }, host);
+        const saved = await add({ input: field("input").value, name: field("name").value, port: field("port").value }, host, current);
+        if (saved) await host.refresh();
+        if (!current()) return;
         reset();
-        await host.refresh();
         host.done();
       } catch (err) {
+        if (!current()) return;
         showError(String(err && err.message ? err.message : err));
         field("input").focus();
       } finally {
-        submit.disabled = false;
-        submit.classList.remove("is-busy");
+        if (current()) busy(false);
       }
     });
 
@@ -160,9 +175,11 @@ const AddDevice = (() => {
           setAdvanced(el.getAttribute("aria-expanded") !== "true");
           return;
         case "remove": {
+          const operation = ++revision;
           el.disabled = true;
           const problem = await remove(el.dataset.host, host);
           el.disabled = false;
+          if (operation !== revision) return;
           // The error sits under the link; it goes when the page is drawn again.
           let line = el.nextElementSibling;
           if (!line || !line.classList.contains("ad-remove-error")) {
@@ -178,6 +195,7 @@ const AddDevice = (() => {
         }
       }
     });
+    return invalidate;
   }
 
   return { merge, add, remove, addRowHtml, pageHtml, removeHtml, mount, SUBTITLE };

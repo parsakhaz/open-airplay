@@ -127,3 +127,40 @@ test("in the panel it is on window, where the list's sendRows() looks for it", (
   vm.runInNewContext(fs.readFileSync(require.resolve("../../ui/add-device.js"), "utf8"), sandbox);
   assert.equal(typeof sandbox.window.AddDevice?.merge, "function");
 });
+
+test("editing or reopening the form supersedes delayed saves and removals", async () => {
+  const events = {};
+  const control = { classList: { toggle() {} }, setAttribute() {}, querySelector: () => control };
+  const input = { value: "den.local" };
+  const form = {
+    elements: { input, name: {}, port: {} },
+    reset() { input.value = ""; },
+    querySelector: () => control,
+    addEventListener(name, fn) { events[name] = fn; },
+  };
+  const document = { addEventListener(name, fn) { events[name] = fn; } };
+  const sandbox = { window: {}, document, setTimeout() {} };
+  require("node:vm").runInNewContext(require("node:fs").readFileSync(require.resolve("../../ui/add-device.js"), "utf8"), sandbox);
+  const pending = [];
+  let closed = 0;
+  sandbox.window.AddDevice.mount({ querySelector: () => form }, {
+    invoke: (cmd) => cmd === "added_device_check" ? { host: input.value } : new Promise((resolve) => pending.push(resolve)),
+    scanHosts: async () => [], open() {}, done() { closed++; }, refresh: async () => {},
+  });
+  const click = (addDevice) => events.click({ target: { closest: () => ({ dataset: { addDevice, host: "den.local" } }) } });
+  const save = events.submit({ preventDefault() {} });
+  await new Promise(setImmediate);
+  input.value = "office.local";
+  events.input();
+  pending.shift()([]);
+  await save;
+  assert.equal(input.value, "office.local");
+  assert.equal(control.disabled, false);
+  const remove = click("remove");
+  await click("open");
+  input.value = "bedroom.local";
+  pending.shift()([]);
+  await remove;
+  assert.equal(input.value, "bedroom.local");
+  assert.equal(closed, 0);
+});

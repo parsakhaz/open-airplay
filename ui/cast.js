@@ -17,7 +17,8 @@ if (typeof module !== "undefined" && module.exports) module.exports = { castDrop
 if (typeof window !== "undefined" && window.__TAURI__) window.OapCast = (() => {
   const T = window.__TAURI__;
   const { invoke } = T.core;
-  const { listen } = T.event;
+  const registrationFailed = (err) => console.warn("Casting events unavailable", err);
+  const listen = (name, handler) => T.event.listen(name, handler).catch(registrationFailed);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
   // UI-side limits, a little longer than the helper's own (scan 8 s, connect 12 s, start 2 s).
@@ -106,6 +107,14 @@ if (typeof window !== "undefined" && window.__TAURI__) window.OapCast = (() => {
     if (c && c.timer) { clearTimeout(c.timer); c.timer = null; }
   }
 
+  // Retire the request even if the helper never sends a final event.
+  function retire(identifier, id, fields) {
+    if (castOf(identifier).id !== id) return;
+    handlers.delete(id);
+    clearTimer(identifier);
+    update(identifier, { ...fields, id: nextId++ });
+  }
+
   /** Casts a link or a file path. A speaker gets the audio stream; everything else plays it itself.
    *  `paired`: the retry right after pairing (so a second "needs pairing" says the code didn't take). */
   function cast(device, media, paired = false) {
@@ -116,10 +125,11 @@ if (typeof window !== "undefined" && window.__TAURI__) window.OapCast = (() => {
       : { cmd: "play_url", identifier, name, url: media };
     if (address) cmd.address = address; // reaches a device added by address that no scan has seen
     clearTimer(identifier);
+    handlers.delete(castOf(identifier).id);
     const id = send(cmd, (msg) => onCastEvent(identifier, id, msg));
     const timer = setTimeout(() => {
       if (castOf(identifier).id !== id || castOf(identifier).state !== "connecting") return;
-      update(identifier, { state: "error", message: `${name} didn't answer. Check it's on and on the same network.`, timer: null });
+      retire(identifier, id, { state: "error", message: `${name} didn't answer. Check it's on and on the same network.`, timer: null });
       invoke("sender_stop", { identifier }).catch(() => {});
     }, CONNECT_TIMEOUT_MS);
     update(identifier, { state: "connecting", message: "", notice: "", id, name, media, timer, device: { ...device }, paired });
@@ -127,6 +137,7 @@ if (typeof window !== "undefined" && window.__TAURI__) window.OapCast = (() => {
 
   function onCastEvent(identifier, id, msg) {
     if (castOf(identifier).id !== id) return; // a newer cast on this device replaced this one
+    if (!FINAL.has(msg.event) && (msg.event !== "playing" || castOf(identifier).state === "stopping")) return;
     clearTimer(identifier);
     switch (msg.event) {
       case "playing": return update(identifier, { state: "playing" });
@@ -210,17 +221,15 @@ if (typeof window !== "undefined" && window.__TAURI__) window.OapCast = (() => {
     if (!isActive(c) || c.state === "stopping") return;
     clearTimer(identifier);
     const id = c.id;
-    update(identifier, { state: "stopping" });
+    const timer = setTimeout(() => {
+      retire(identifier, id, { state: "idle", message: "" });
+    }, STOP_FALLBACK_MS);
+    update(identifier, { state: "stopping", timer, codeRound: (c.codeRound || 0) + 1 });
     try {
       await invoke("sender_stop", { identifier });
     } catch (err) {
-      return update(identifier, { state: "error", message: String(err) });
+      if (castOf(identifier).state === "stopping") retire(identifier, id, { state: "error", message: String(err) });
     }
-    // The ended cast reports "stopped"; if the helper had already gone there is nothing to report.
-    setTimeout(() => {
-      const now = castOf(identifier);
-      if (now.id === id && now.state === "stopping") update(identifier, { state: "idle", message: "" });
-    }, STOP_FALLBACK_MS);
   }
 
   // ---------- the device page's cast part ----------
@@ -382,7 +391,7 @@ if (typeof window !== "undefined" && window.__TAURI__) window.OapCast = (() => {
         return;
       }
       renderPage();
-    });
+    }).catch(registrationFailed);
   }
 
   /** Whether the open page currently takes a cast (not while one is running there). */
