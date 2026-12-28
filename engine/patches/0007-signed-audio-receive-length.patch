@@ -1,0 +1,18 @@
+Keep Winsock's -1 signed so a failed first control receive cannot register
+a peer. Only log the data packet type when the second byte was received.
+
+diff --git a/lib/raop_rtp.c b/lib/raop_rtp.c
+--- a/lib/raop_rtp.c
++++ b/lib/raop_rtp.c
+@@ -401,5 +401,5 @@ raop_rtp_thread_udp(void *arg)
+     raop_rtp_t *raop_rtp = arg;
+     unsigned char packet[RAOP_PACKET_LEN];
+-    unsigned int packetlen = 0;
++    int packetlen = 0;
+     struct sockaddr_storage saddr = {0};
+     socklen_t saddrlen = 0;
+@@ -601,3 +601,3 @@ raop_rtp_thread_udp(void *arg)
+             if (packetlen < 12)  {
+-                if (logger_debug) {
++                if (logger_debug && packetlen >= 2) {
+                     char *str = utils_data_to_string(packet, packetlen, 16);
