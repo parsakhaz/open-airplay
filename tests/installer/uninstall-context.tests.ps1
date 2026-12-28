@@ -35,5 +35,18 @@ Test "the launcher's version is read from the parent process's file" {
   Assert-Equal '' (Get-LauncherVersion -ProcessId 999999999) 'no such process'
 }
 
+Test "the launcher path can contain brackets" {
+  $source = (Get-Process -Id $PID).Path
+  $launcher = Join-Path $env:TEMP "setup[$PID].exe"
+  try {
+    Copy-Item -LiteralPath $source -Destination $launcher
+    function Get-CimInstance { [PSCustomObject]@{ ParentProcessId = 123; ExecutablePath = $launcher } }
+    $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($launcher).ProductVersion
+    Assert-Equal $version (Get-LauncherVersion -ProcessId 456) 'bracketed path'
+  } finally {
+    Remove-Item -LiteralPath $launcher -ErrorAction SilentlyContinue
+  }
+}
+
 if ($script:failures) { "$script:failures failed"; exit 1 }
 "all passed"

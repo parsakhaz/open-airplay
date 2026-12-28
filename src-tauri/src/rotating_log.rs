@@ -50,7 +50,7 @@ struct Inner {
     path: PathBuf,
     max_bytes: u64,
     keep: usize,
-    /// None only if reopening after a rotation failed; lines are then dropped.
+    /// A failed rotation leaves this empty until the next write retries.
     file: Option<File>,
     len: u64,
 }
@@ -59,8 +59,10 @@ impl RotatingLog {
     /// Opens `path` for appending, first moving any earlier run's log aside.
     pub fn open(path: &Path, max_bytes: u64, keep: usize) -> io::Result<Self> {
         if fs::metadata(path).is_ok_and(|m| m.len() > 0) {
-            shift(path, keep);
-            let _ = trim_to_tail(&numbered(path, 1), max_bytes);
+            shift(path, keep)?;
+            if keep > 0 {
+                trim_to_tail(&numbered(path, 1), max_bytes)?;
+            }
         }
         let file = append(path)?;
         let len = file.metadata()?.len();
@@ -71,8 +73,11 @@ impl RotatingLog {
     pub fn write_line(&self, line: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = line.len() as u64 + 1;
-        if inner.len > 0 && inner.len + bytes > inner.max_bytes {
-            inner.rotate();
+        if inner.file.is_none() && inner.reopen().is_err() {
+            return;
+        }
+        if inner.len > 0 && inner.len + bytes > inner.max_bytes && inner.rotate().is_err() {
+            return;
         }
         if let Some(file) = inner.file.as_mut() {
             if writeln!(file, "{line}").is_ok() {
@@ -83,11 +88,17 @@ impl RotatingLog {
 }
 
 impl Inner {
-    fn rotate(&mut self) {
+    fn rotate(&mut self) -> io::Result<()> {
         self.file = None; // Windows can't rename a file that is still open.
-        shift(&self.path, self.keep);
-        self.file = append(&self.path).ok();
-        self.len = 0;
+        shift(&self.path, self.keep)?;
+        self.reopen()
+    }
+
+    fn reopen(&mut self) -> io::Result<()> {
+        let file = append(&self.path)?;
+        self.len = file.metadata()?.len();
+        self.file = Some(file);
+        Ok(())
     }
 }
 
@@ -121,16 +132,17 @@ fn trim_to_tail(path: &Path, max_bytes: u64) -> io::Result<()> {
 }
 
 /// Moves `path` to `<stem>.1`, each older file up one number, and drops the one past `keep`.
-fn shift(path: &Path, keep: usize) {
+fn shift(path: &Path, keep: usize) -> io::Result<()> {
     if keep == 0 {
-        let _ = fs::remove_file(path);
-        return;
+        return fs::remove_file(path);
     }
-    let _ = fs::remove_file(numbered(path, keep));
     for n in (1..keep).rev() {
-        let _ = fs::rename(numbered(path, n), numbered(path, n + 1));
+        match fs::rename(numbered(path, n), numbered(path, n + 1)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        }
     }
-    let _ = fs::rename(path, numbered(path, 1));
+    fs::rename(path, numbered(path, 1))
 }
 
 #[cfg(test)]
@@ -202,6 +214,21 @@ no newline".to_vec()), log.clone()).join().unwrap();
         log.write_line("third 123"); // would make 30
         assert_eq!(read(&dir, "engine.1.log").as_deref(), Some("first 123\nsecond 12\n"));
         assert_eq!(read(&dir, "engine.log").as_deref(), Some("third 123\n"));
+    }
+
+    #[test]
+    fn a_blocked_rotation_retries_without_losing_the_original_size() {
+        let dir = dir("blocked");
+        let log = RotatingLog::open(&dir.join("engine.log"), 5, 1).unwrap();
+        log.write_line("full");
+        let blocked = dir.join("engine.1.log");
+        fs::create_dir(&blocked).unwrap();
+        log.write_line("lost");
+        assert_eq!(read(&dir, "engine.log").as_deref(), Some("full\n"));
+        fs::remove_dir(blocked).unwrap();
+        log.write_line("next");
+        assert_eq!(read(&dir, "engine.1.log").as_deref(), Some("full\n"));
+        assert_eq!(read(&dir, "engine.log").as_deref(), Some("next\n"));
     }
 
     #[test]
